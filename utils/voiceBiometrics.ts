@@ -133,8 +133,8 @@ export function isHumanSpeechFrame(buffer: Float32Array, sampleRate: number = 16
     for (let i = 0; i < buffer.length; i++) sumSq += buffer[i] * buffer[i];
     const rms = Math.sqrt(sumSq / buffer.length);
     
-    // Silence floor
-    if (rms < 0.010) {
+    // Silence floor — subido de 0.010 → 0.015 para ignorar ruidos de fondo muy bajos
+    if (rms < 0.015) {
         return { isSpeech: false, pitch: -1, energy: rms };
     }
 
@@ -149,7 +149,9 @@ export function isHumanSpeechFrame(buffer: Float32Array, sampleRate: number = 16
     const isVocalPitch = pitch >= 75 && pitch <= 360;
 
     return {
-        isSpeech: isVocalPitch && rms >= 0.012,
+        // Subido de 0.012 → 0.022: requiere voz más fuerte para considerarla habla humana
+        // Esto evita falsos positivos a volume <18% que causaban phantom turns
+        isSpeech: isVocalPitch && rms >= 0.022,
         pitch,
         energy: rms
     };

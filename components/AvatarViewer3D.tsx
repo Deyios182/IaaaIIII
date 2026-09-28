@@ -5726,7 +5726,7 @@ function FallbackAvatar({ text = 'Cargando a Nova...' }: { text?: string }) {
 
 // --- CAMERA MANAGER ---
 function CameraManager({ viewMode, controlsRef }: { viewMode: string, controlsRef: React.RefObject<any> }) {
-    const { camera } = useThree();
+    const { camera, gl } = useThree();
     const isTransitioning = useRef(false);
     const lastViewMode = useRef(viewMode);
 
@@ -5738,14 +5738,40 @@ function CameraManager({ viewMode, controlsRef }: { viewMode: string, controlsRe
     // Guardar posición y target previos a la cinemática VMD para restaurarlos con precisión al terminar
     const savedPreVmdState = useRef<{ pos: THREE.Vector3; target: THREE.Vector3 } | null>(null);
 
-    // Coordenadas objetivo para cada modo
-    const targets: Record<string, { pos: THREE.Vector3, look: THREE.Vector3 }> = {
-        default: { pos: new THREE.Vector3(0, 3.2, 4.2), look: new THREE.Vector3(0, 2.2, 0) },
-        face: { pos: new THREE.Vector3(0, 2.75, 1.6), look: new THREE.Vector3(0, 2.65, 0) },
-        body: { pos: new THREE.Vector3(0, 1.5, 2.6), look: new THREE.Vector3(0, 1.1, 0) },
-        full: { pos: new THREE.Vector3(0, 1.4, 3.8), look: new THREE.Vector3(0, 1.0, 0) },
-        selfie: { pos: new THREE.Vector3(0.4, 2.8, 1.0), look: new THREE.Vector3(0, 2.6, 0) },
-        back: { pos: new THREE.Vector3(0, 1.6, -3.8), look: new THREE.Vector3(0, 1.5, 0) },
+    // Coordenadas objetivo para cada modo (Cálculo dinámico basado en la posición de la cabeza)
+    const getTargets = () => {
+        let headX = 0;
+        let headY = 2.65; // Default fallback
+        let headZ = 0;
+        if (typeof window !== 'undefined' && (window as any).__activeAvatarScene) {
+            const scene = (window as any).__activeAvatarScene as THREE.Object3D;
+            const headBone = scene.getObjectByName('Head') || 
+                             scene.getObjectByName('mixamorigHead') || 
+                             scene.getObjectByName('head') ||
+                             scene.getObjectByName('J_Bip_C_Head') ||
+                             scene.getObjectByName('頭');
+            if (headBone) {
+                const worldPos = new THREE.Vector3();
+                headBone.getWorldPosition(worldPos);
+                if (worldPos.y > 0.5 && worldPos.y < 3.5) {
+                    headX = worldPos.x;
+                    headY = worldPos.y;
+                    headZ = worldPos.z;
+                }
+            }
+        }
+        return {
+            default: { pos: new THREE.Vector3(headX, headY + 0.55, headZ + 4.2), look: new THREE.Vector3(headX, headY - 0.45, headZ) },
+            face: { pos: new THREE.Vector3(headX, headY + 0.1, headZ + 1.6), look: new THREE.Vector3(headX, headY, headZ) },
+            body: { pos: new THREE.Vector3(headX, headY - 1.15, headZ + 2.6), look: new THREE.Vector3(headX, headY - 1.55, headZ) },
+            full: { pos: new THREE.Vector3(headX, headY - 1.25, headZ + 3.8), look: new THREE.Vector3(headX, headY - 1.65, headZ) },
+            selfie: { pos: new THREE.Vector3(headX + 0.4, headY + 0.15, headZ + 1.0), look: new THREE.Vector3(headX, headY - 0.05, headZ) },
+            back: { pos: new THREE.Vector3(headX, headY - 1.05, headZ - 3.8), look: new THREE.Vector3(headX, headY - 1.15, headZ) },
+            behind: { pos: new THREE.Vector3(headX, headY - 0.65, headZ - 3.2), look: new THREE.Vector3(headX, headY - 0.85, headZ) }, // Espalda más cercana
+            butt: { pos: new THREE.Vector3(headX, headY - 1.55, headZ - 2.0), look: new THREE.Vector3(headX, headY - 1.65, headZ) }, // Trasero
+            ass: { pos: new THREE.Vector3(headX, headY - 1.55, headZ - 2.0), look: new THREE.Vector3(headX, headY - 1.65, headZ) },
+            trasero: { pos: new THREE.Vector3(headX, headY - 1.55, headZ - 2.0), look: new THREE.Vector3(headX, headY - 1.65, headZ) },
+        } as Record<string, { pos: THREE.Vector3, look: THREE.Vector3 }>;
     };
 
     const [currentViewMode, setCurrentViewMode] = useState<string>(viewMode || 'default');
@@ -5766,6 +5792,7 @@ function CameraManager({ viewMode, controlsRef }: { viewMode: string, controlsRe
             if (!clip) return;
 
             // Guardar posición de cámara y target previos para volver al terminar
+            const targets = getTargets();
             const currentTarget = controlsRef.current?.target
                 ? controlsRef.current.target.clone()
                 : (targets[currentViewMode]?.look?.clone() || targets.default.look.clone());
@@ -5810,10 +5837,10 @@ function CameraManager({ viewMode, controlsRef }: { viewMode: string, controlsRe
                     controlsRef.current.enabled = true;
                 }
 
-                // Activar transición de regreso suave
+                // Activar transición de regreso suave (seguimiento continuo)
                 isTransitioning.current = true;
+                // Liberar el estado estático guardado después de 2.5s para que vuelva a trackear al personaje
                 setTimeout(() => {
-                    isTransitioning.current = false;
                     savedPreVmdState.current = null;
                 }, 2500);
 
@@ -5843,6 +5870,7 @@ function CameraManager({ viewMode, controlsRef }: { viewMode: string, controlsRe
         const handlePresetEvent = (e: Event) => {
             const detail = (e as CustomEvent).detail;
             const preset = (detail?.preset || detail?.view || '').toLowerCase().trim();
+            const targets = getTargets();
             if (preset && targets[preset]) {
                 console.log(`🎥 [CameraManager] Preset de cámara recibido vía evento: "${preset}"`);
                 setCurrentViewMode(preset);
@@ -5864,29 +5892,33 @@ function CameraManager({ viewMode, controlsRef }: { viewMode: string, controlsRe
     // Detectar cambio de modo de vista
     useEffect(() => {
         if (!isVmdCameraActive.current) {
-            isTransitioning.current = true;
-            const timer = setTimeout(() => { isTransitioning.current = false; }, 2500);
-            return () => clearTimeout(timer);
+            isTransitioning.current = true; // Mantener el auto-seguimiento permanente
+            // Se elimina el setTimeout(..., 2500) para que la cámara dinámica no se congele.
+            // Solo se detendrá si el usuario arrastra manualmente con el ratón.
         }
     }, [currentViewMode]);
 
     // Detectar interacción del usuario para cancelar transición
     useEffect(() => {
-        const controls = controlsRef.current;
-        if (!controls) return;
-
         const onStart = () => {
-            // Si el usuario toca los controles, paramos la transición automática
+            // Si el usuario toca el canvas 3D, paramos la transición automática para darle el control manual
             isTransitioning.current = false;
+            savedPreVmdState.current = null; // Liberar también cualquier posición estática guardada
             // Si el usuario arrastra manualmente la pantalla mientras la cámara cinemática corre, liberar control
             if (isVmdCameraActive.current) {
                 window.dispatchEvent(new CustomEvent('nova-vmd-camera-stop'));
             }
         };
 
-        controls.addEventListener('start', onStart);
-        return () => controls.removeEventListener('start', onStart);
-    }, [controlsRef]);
+        const canvas = gl.domElement;
+        canvas.addEventListener('pointerdown', onStart);
+        canvas.addEventListener('wheel', onStart);
+        
+        return () => {
+            canvas.removeEventListener('pointerdown', onStart);
+            canvas.removeEventListener('wheel', onStart);
+        };
+    }, [gl]);
 
     useFrame((state, delta) => {
         // 1. Si la cámara cinemática VMD está activa, tiene control total
@@ -5901,19 +5933,36 @@ function CameraManager({ viewMode, controlsRef }: { viewMode: string, controlsRe
             return;
         }
 
+        // Si el usuario eligió vista libre y no estamos restaurando de una cinemática, no forzar posición
+        if (currentViewMode === 'free' && !savedPreVmdState.current) {
+            return;
+        }
+
         // 2. Modo de cámara DINÁMICA (Cinemática orbital suave cuando no hay VMD o por selección directa)
         if (currentViewMode === 'dynamic') {
+            if (!isTransitioning.current) return; // Si el usuario arrastra la pantalla, se pausa la cinemática para darle control
+
+            const targets = getTargets();
+            const headX = targets.face.look.x;
+            const headY = targets.face.look.y;
+            const headZ = targets.face.look.z;
+
             const time = state.clock.getElapsedTime() * 0.45;
             const radius = 3.6 + Math.sin(time * 0.4) * 0.35;
-            const targetY = 1.35 + Math.sin(time * 0.7) * 0.25;
+            const targetY = headY - 1.3 + Math.sin(time * 0.7) * 0.25;
 
-            camera.position.x = Math.sin(time) * radius;
-            camera.position.z = Math.cos(time) * radius;
-            camera.position.y = 2.1 + Math.sin(time * 0.5) * 0.3;
+            const targetCamPos = new THREE.Vector3(
+                headX + Math.sin(time) * radius,
+                headY - 0.5 + Math.sin(time * 0.5) * 0.3,
+                headZ + Math.cos(time) * radius
+            );
+            const targetCamLook = new THREE.Vector3(headX, targetY, headZ);
 
-            camera.lookAt(0, targetY, 0);
+            // Interpolamos suavemente la posición para evitar saltos bruscos
+            camera.position.lerp(targetCamPos, 3.0 * delta);
+            
             if (controlsRef.current) {
-                controlsRef.current.target.set(0, targetY, 0);
+                controlsRef.current.target.lerp(targetCamLook, 5.0 * delta);
                 controlsRef.current.update();
             }
             return;
@@ -5923,20 +5972,11 @@ function CameraManager({ viewMode, controlsRef }: { viewMode: string, controlsRe
         if (!isTransitioning.current) return;
 
         // Si tenemos un estado guardado antes de una cinemática VMD, restaurar hacia ese estado exacto
+        const targets = getTargets();
         const target = savedPreVmdState.current
             ? { pos: savedPreVmdState.current.pos, look: savedPreVmdState.current.target }
             : (targets[currentViewMode] || targets.default);
         const lerpFactor = 5.0 * delta; // Velocidad de transición
-
-        // Calcular distancias
-        const distPos = camera.position.distanceTo(target.pos);
-        const distLook = controlsRef.current ? controlsRef.current.target.distanceTo(target.look) : 0;
-
-        // Si estamos muy cerca, terminamos la transición para ahorrar recursos y liberar control
-        if (distPos < 0.05 && distLook < 0.05) {
-            isTransitioning.current = false;
-            savedPreVmdState.current = null;
-        }
 
         // Mover cámara
         camera.position.lerp(target.pos, lerpFactor);

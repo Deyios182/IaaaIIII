@@ -6,7 +6,7 @@
 import React, { useState, useRef, useCallback, useEffect } from 'react';
 import AvatarViewer3D from '../components/AvatarViewer3D';
 import { animationStore, StoredAnimation, LegCalibrationData, DEFAULT_LEG_CALIBRATION, BoneOffsets } from '../utils/animationStore';
-import { modelStore, SavedModelInfo } from '../utils/modelStore';
+import { modelStore, SavedModelInfo, AvatarProfile, setAvatarProfile, getAvatarProfile, setAvatarNickname, getAvatarNickname, buildAvatarContextBlock } from '../utils/modelStore';
 import { AvatarSettings } from '../types';
 import { BoneMappingResult } from '../utils/mixamoRetargeter';
 import { inspectVmd } from '../utils/vmdLoader';
@@ -177,6 +177,11 @@ const AvatarStudio: React.FC<AvatarStudioProps> = ({ avatar, updateAvatar, allow
   const [pickingLibraryForExtra, setPickingLibraryForExtra] = useState<{ animName: string; dancerId: string; name: string; role: string; offsetX: number; offsetZ: number } | null>(null);
   const [savedModelInfo, setSavedModelInfo] = useState<SavedModelInfo | null>(null);
   const [savedModelList, setSavedModelList] = useState<SavedModelInfo[]>([]);
+  const [editingFileName, setEditingFileName] = useState<string | null>(null);
+  const [editingProfile, setEditingProfile] = useState<AvatarProfile>({});
+  // Legacy rename state for compatibility
+  const [renamingFileName, setRenamingFileName] = useState<string | null>(null);
+  const [renameInputValue, setRenameInputValue] = useState('');
   const actionTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   const [boneMapping, setBoneMapping] = useState<BoneMappingResult[]>([]);
   const [boneMappingRaw, setBoneMappingRaw] = useState<Record<string, string>>({});
@@ -1248,66 +1253,248 @@ const AvatarStudio: React.FC<AvatarStudioProps> = ({ avatar, updateAvatar, allow
                   <span className="text-[8px] text-slate-500">Persisten al reiniciar</span>
                 </div>
 
-                <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
+              <div className="space-y-2 max-h-[420px] overflow-y-auto pr-1 custom-scrollbar">
                   {savedModelList.map(item => {
                     const isActive = savedModelInfo?.fileName === item.fileName;
+                    const profile = item.profile || {};
+                    const displayLabel = profile.displayName || item.fileName;
+                    const isEditing = editingFileName === item.fileName;
+
                     return (
                       <div
                         key={item.fileName}
-                        className={`flex items-center justify-between p-2 rounded-lg border transition-all ${isActive
-                            ? 'bg-violet-600/20 border-violet-500 text-white shadow-sm'
-                            : 'bg-black/20 border-white/5 hover:border-white/20 text-slate-300'
-                          }`}
+                        className={`rounded-xl border transition-all overflow-hidden ${
+                          isActive
+                            ? 'border-violet-500 bg-violet-600/10 shadow-md shadow-violet-500/10'
+                            : 'border-white/5 bg-black/20 hover:border-white/15'
+                        }`}
                       >
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            setUploadStatus(`⏳ Cargando modelo ${item.fileName}...`);
-                            const res = await modelStore.loadModelByName(item.fileName);
-                            if (res) {
-                              updateAvatar({ modelUrl: res.url });
-                              setUploadStatus(`✅ Modelo "${item.fileName}" activado`);
-                              setTimeout(() => setUploadStatus(''), 3000);
-                            }
-                          }}
-                          className="flex items-center gap-2 flex-1 text-left min-w-0"
-                          title="Clic para activar este modelo"
-                        >
-                          <span className={`material-symbols-outlined text-sm shrink-0 ${isActive ? 'text-violet-400' : 'text-slate-500'}`}>
-                            {isActive ? 'check_circle' : 'deployed_code'}
-                          </span>
-                          <div className="min-w-0 truncate">
-                            <span className="text-[10px] font-bold block truncate">{item.fileName}</span>
-                            <span className="text-[8px] text-slate-500 block">
-                              .{item.fileType} • {(item.fileSize / (1024 * 1024)).toFixed(1)} MB {isActive ? '• ACTIVO' : ''}
-                            </span>
-                          </div>
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={async (e) => {
-                            e.stopPropagation();
-                            if (confirm(`¿Eliminar "${item.fileName}" de tus modelos guardados?`)) {
-                              await modelStore.deleteSavedModel(item.fileName);
-                              const list = await modelStore.getAllSavedModels();
-                              setSavedModelList(list);
-                              if (isActive) {
-                                handleResetDefaultModel();
+                        {/* Cabecera de la skin */}
+                        <div className="flex items-center gap-2 p-2">
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              setUploadStatus(`\u23f3 Cargando ${displayLabel}...`);
+                              const res = await modelStore.loadModelByName(item.fileName);
+                              if (res) {
+                                updateAvatar({ modelUrl: res.url });
+                                setUploadStatus(`\u2705 Skin "${displayLabel}" activada`);
+                                setTimeout(() => setUploadStatus(''), 3000);
                               }
-                            }
-                          }}
-                          className="p-1 text-slate-500 hover:text-red-400 transition-colors ml-1"
-                          title="Eliminar de la biblioteca"
-                        >
-                          <span className="material-symbols-outlined text-xs">delete</span>
-                        </button>
+                            }}
+                            className="flex items-center gap-2 flex-1 text-left min-w-0"
+                            title="Activar esta skin"
+                          >
+                            <span className={`material-symbols-outlined text-base shrink-0 ${isActive ? 'text-violet-400' : 'text-slate-600'}`}>
+                              {isActive ? 'check_circle' : 'deployed_code'}
+                            </span>
+                            <div className="min-w-0 flex-1">
+                              <span className={`text-[11px] font-bold block truncate ${isActive ? 'text-violet-300' : 'text-white/90'}`}>
+                                {displayLabel}
+                              </span>
+                              <div className="flex items-center gap-1.5 flex-wrap mt-0.5">
+                                {profile.origin && (
+                                  <span className="text-[8px] bg-violet-500/20 text-violet-300 px-1.5 py-0.5 rounded-full font-medium">
+                                    {profile.origin}
+                                  </span>
+                                )}
+                                {profile.tags && profile.tags.split(',').slice(0, 2).map(tag => tag.trim()).filter(Boolean).map(tag => (
+                                  <span key={tag} className="text-[7px] bg-white/5 text-slate-500 px-1 py-0.5 rounded-full">
+                                    {tag}
+                                  </span>
+                                ))}
+                                <span className="text-[8px] text-slate-600">
+                                  .{item.fileType} \u2022 {(item.fileSize / (1024 * 1024)).toFixed(1)}MB{isActive ? ' \u2022 ACTIVO' : ''}
+                                </span>
+                              </div>
+                              {profile.shortDesc && (
+                                <span className="text-[8px] text-slate-500 block truncate mt-0.5">{profile.shortDesc}</span>
+                              )}
+                            </div>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              if (isEditing) {
+                                setEditingFileName(null);
+                              } else {
+                                setEditingFileName(item.fileName);
+                                setEditingProfile(getAvatarProfile(item.fileName));
+                              }
+                            }}
+                            className={`p-1.5 rounded-lg transition-colors ${
+                              isEditing ? 'text-violet-400 bg-violet-500/20' : 'text-slate-500 hover:text-violet-400 hover:bg-violet-500/10'
+                            }`}
+                            title="Editar ficha del personaje"
+                          >
+                            <span className="material-symbols-outlined text-sm">{isEditing ? 'expand_less' : 'badge'}</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={async (e) => {
+                              e.stopPropagation();
+                              if (confirm(`\u00bfEliminar "${displayLabel}" de tus modelos guardados?`)) {
+                                await modelStore.deleteSavedModel(item.fileName);
+                                const list = await modelStore.getAllSavedModels();
+                                setSavedModelList(list);
+                                if (isActive) handleResetDefaultModel();
+                              }
+                            }}
+                            className="p-1.5 text-slate-600 hover:text-red-400 transition-colors rounded-lg hover:bg-red-500/10"
+                            title="Eliminar skin"
+                          >
+                            <span className="material-symbols-outlined text-sm">delete</span>
+                          </button>
+                        </div>
+
+                        {/* Panel de ficha del personaje (expandible) */}
+                        {isEditing && (
+                          <div className="border-t border-white/5 bg-[#0d0d1a] p-3 space-y-2.5">
+                            <div className="flex items-center gap-1.5 mb-1">
+                              <span className="material-symbols-outlined text-sm text-violet-400">badge</span>
+                              <span className="text-[10px] font-bold text-violet-400 uppercase tracking-wider">Ficha del Personaje</span>
+                            </div>
+
+                            <div className="grid grid-cols-2 gap-2">
+                              <div>
+                                <label className="text-[8px] text-slate-500 uppercase tracking-wider block mb-1">\ud83c\udff7\ufe0f Nombre</label>
+                                <input
+                                  type="text"
+                                  value={editingProfile.displayName || ''}
+                                  onChange={e => setEditingProfile(p => ({ ...p, displayName: e.target.value }))}
+                                  placeholder="Kafka, Sakura..."
+                                  className="w-full bg-[#15151e] border border-white/5 text-white text-[10px] rounded-lg px-2 py-1.5 outline-none focus:border-violet-500/50 placeholder-slate-700 transition-all"
+                                />
+                              </div>
+                              <div>
+                                <label className="text-[8px] text-slate-500 uppercase tracking-wider block mb-1">\ud83c\udfae Origen</label>
+                                <input
+                                  type="text"
+                                  value={editingProfile.origin || ''}
+                                  onChange={e => setEditingProfile(p => ({ ...p, origin: e.target.value }))}
+                                  placeholder="Honkai: Star Rail..."
+                                  className="w-full bg-[#15151e] border border-white/5 text-white text-[10px] rounded-lg px-2 py-1.5 outline-none focus:border-violet-500/50 placeholder-slate-700 transition-all"
+                                />
+                              </div>
+                            </div>
+
+                            <div>
+                              <label className="text-[8px] text-slate-500 uppercase tracking-wider block mb-1">\ud83d\udcdd Descripci\u00f3n corta</label>
+                              <input
+                                type="text"
+                                value={editingProfile.shortDesc || ''}
+                                onChange={e => setEditingProfile(p => ({ ...p, shortDesc: e.target.value }))}
+                                placeholder="Miembro de los Cazadores de Estelaron, misteriosa..."
+                                className="w-full bg-[#15151e] border border-white/5 text-white text-[10px] rounded-lg px-2 py-1.5 outline-none focus:border-violet-500/50 placeholder-slate-700 transition-all"
+                              />
+                            </div>
+
+                            <div>
+                              <label className="text-[8px] text-slate-500 uppercase tracking-wider block mb-1">\ud83c\udfa8 Apariencia visual</label>
+                              <textarea
+                                value={editingProfile.visualDesc || ''}
+                                onChange={e => setEditingProfile(p => ({ ...p, visualDesc: e.target.value }))}
+                                placeholder="Cabello magenta, gafas de sol, ojos violeta, top negro y leggings rosa..."
+                                rows={2}
+                                className="w-full bg-[#15151e] border border-white/5 text-white text-[10px] rounded-lg px-2 py-1.5 outline-none focus:border-violet-500/50 placeholder-slate-700 transition-all resize-none"
+                              />
+                            </div>
+
+                            <div>
+                              <label className="text-[8px] text-slate-500 uppercase tracking-wider block mb-1">\ud83d\udcac Personalidad (Nova la adopta con esta skin)</label>
+                              <textarea
+                                value={editingProfile.personality || ''}
+                                onChange={e => setEditingProfile(p => ({ ...p, personality: e.target.value }))}
+                                placeholder="Serena, elegante, enimgm\u00e1tica. Habla con calma incluso en peligro..."
+                                rows={3}
+                                className="w-full bg-[#15151e] border border-white/5 text-white text-[10px] rounded-lg px-2 py-1.5 outline-none focus:border-violet-500/50 placeholder-slate-700 transition-all resize-none"
+                              />
+                            </div>
+
+                            <div>
+                              <label className="text-[8px] text-slate-500 uppercase tracking-wider block mb-1">\ud83d\udcd6 Lore / Historia</label>
+                              <textarea
+                                value={editingProfile.lore || ''}
+                                onChange={e => setEditingProfile(p => ({ ...p, lore: e.target.value }))}
+                                placeholder="Es la mano derecha de Elio y mentora del Trazacaminos..."
+                                rows={2}
+                                className="w-full bg-[#15151e] border border-white/5 text-white text-[10px] rounded-lg px-2 py-1.5 outline-none focus:border-violet-500/50 placeholder-slate-700 transition-all resize-none"
+                              />
+                            </div>
+
+                            <div className="grid grid-cols-2 gap-2">
+                              <div>
+                                <label className="text-[8px] text-slate-500 uppercase tracking-wider block mb-1">\ud83d\udd16 Tags</label>
+                                <input
+                                  type="text"
+                                  value={editingProfile.tags || ''}
+                                  onChange={e => setEditingProfile(p => ({ ...p, tags: e.target.value }))}
+                                  placeholder="anime, HSR, waifu..."
+                                  className="w-full bg-[#15151e] border border-white/5 text-white text-[10px] rounded-lg px-2 py-1.5 outline-none focus:border-violet-500/50 placeholder-slate-700 transition-all"
+                                />
+                              </div>
+                              <div>
+                                <label className="text-[8px] text-slate-500 uppercase tracking-wider block mb-1">\ud83c\udfa4 Tono de voz</label>
+                                <input
+                                  type="text"
+                                  value={editingProfile.voiceHint || ''}
+                                  onChange={e => setEditingProfile(p => ({ ...p, voiceHint: e.target.value }))}
+                                  placeholder="Suave, tranquila..."
+                                  className="w-full bg-[#15151e] border border-white/5 text-white text-[10px] rounded-lg px-2 py-1.5 outline-none focus:border-violet-500/50 placeholder-slate-700 transition-all"
+                                />
+                              </div>
+                            </div>
+
+                            <div>
+                              <label className="text-[8px] text-slate-500 uppercase tracking-wider block mb-1">\ud83d\udc4b Frase de activaci\u00f3n</label>
+                              <input
+                                type="text"
+                                value={editingProfile.greeting || ''}
+                                onChange={e => setEditingProfile(p => ({ ...p, greeting: e.target.value }))}
+                                placeholder="Interesante que hayas elegido esta forma... \u00bfen qu\u00e9 puedo ayudarte?"
+                                className="w-full bg-[#15151e] border border-white/5 text-white text-[10px] rounded-lg px-2 py-1.5 outline-none focus:border-violet-500/50 placeholder-slate-700 transition-all"
+                              />
+                            </div>
+
+                            <div className="flex gap-2 pt-1">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setAvatarProfile(item.fileName, editingProfile);
+                                  const updatedList = savedModelList.map(m =>
+                                    m.fileName === item.fileName ? { ...m, profile: { ...editingProfile } } : m
+                                  );
+                                  setSavedModelList(updatedList);
+                                  setEditingFileName(null);
+                                  setUploadStatus(`\u2705 Ficha de "${editingProfile.displayName || item.fileName}" guardada`);
+                                  setTimeout(() => setUploadStatus(''), 3000);
+                                }}
+                                className="flex-1 flex items-center justify-center gap-1.5 bg-violet-600/30 hover:bg-violet-600/50 border border-violet-500/40 text-violet-300 text-[10px] font-bold rounded-lg py-1.5 transition-all"
+                              >
+                                <span className="material-symbols-outlined text-xs">save</span>
+                                Guardar ficha
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setEditingFileName(null)}
+                                className="px-3 flex items-center gap-1 bg-white/5 hover:bg-white/10 border border-white/5 text-slate-400 text-[10px] rounded-lg py-1.5 transition-all"
+                              >
+                                <span className="material-symbols-outlined text-xs">close</span>
+                                Cancelar
+                              </button>
+                            </div>
+                          </div>
+                        )}
                       </div>
                     );
                   })}
-                </div>
               </div>
+            </div>
             )}
+
 
             <div className="relative">
               <input type="text" placeholder="URL de modelo (.glb, .pmx, .zip)..."
@@ -2754,6 +2941,8 @@ const AvatarStudio: React.FC<AvatarStudioProps> = ({ avatar, updateAvatar, allow
                                 <option value="default">📐 Frontal</option>
                                 <option value="face">👤 Rostro</option>
                                 <option value="full">🧍 Cuerpo entero</option>
+                                <option value="behind">🔙 Espalda</option>
+                                <option value="butt">🍑 Trasero</option>
                                 <option value="free">🖱️ Libre (Ratón)</option>
                               </select>
                             </div>

@@ -297,6 +297,9 @@ import { createAutonomyEngine, getAutonomyEngine } from '../services/AutonomyEng
 import { asmrEngine } from '../services/ASMRSoundEngine';
 import { trackMediaProgress, buildMediaMemoryPromptBlock, getActiveMediaSession, type WatchedMedia } from '../services/MediaMemoryService';
 import { generateReconnectContext } from '../services/ContextSummarizerService';
+import { modelStore, getAllAvatarNicknames, setAvatarNickname, buildAvatarContextBlock, getAvatarProfile, type SavedModelInfo } from '../utils/modelStore';
+
+
 
 
 // ⏱️ Formateador de Fecha, Hora y Milisegundos [HH:mm:ss.SSS] para Profiling de Latencia
@@ -450,7 +453,7 @@ function executeBodyCommandsFromText(rawText: string, setEmotionFn?: (e: any) =>
       // Limpiar comillas o caracteres extra
       targetView = targetView.replace(/['"()]/g, '').trim();
     }
-    const validViews = ['default', 'face', 'body', 'full', 'selfie', 'back'];
+    const validViews = ['default', 'face', 'body', 'full', 'selfie', 'back', 'behind', 'butt', 'ass', 'trasero'];
     if (validViews.includes(targetView)) {
       console.log('📸 [Text Tag] controlCamera detectado:', targetView);
       window.dispatchEvent(new CustomEvent('nova-camera-preset', { detail: { preset: targetView } }));
@@ -896,6 +899,16 @@ const Dashboard: React.FC<DashboardProps> = ({ state, addMessage, setBoldMode, u
   const [asmrVolume, setAsmrVolume] = useState(0.3);
   const [asmrFilterFreq, setAsmrFilterFreq] = useState(400);
   const [showAsmrPanel, setShowAsmrPanel] = useState(false);
+
+  // 🎭 Lista de avatares/skins personalizadas del usuario guardadas en IndexedDB
+  const [savedAvatarList, setSavedAvatarList] = useState<SavedModelInfo[]>([]);
+  useEffect(() => {
+    modelStore.getAllSavedModels().then(list => setSavedAvatarList(list));
+    const unsub = modelStore.subscribe(() => {
+      modelStore.getAllSavedModels().then(list => setSavedAvatarList(list));
+    });
+    return unsub;
+  }, []);
 
 
 
@@ -2873,15 +2886,40 @@ ${sessionLog}
 
   const [emotion, setEmotion] = useState<Emotion>('neutral');
   const [action, setAction] = useState<string | null>(null);
+  
+  // QUEUE DE ANIMACIONES
+  const actionQueueRef = useRef<string[]>([]);
+  const isActionPlayingRef = useRef<boolean>(false);
+
+  const processActionQueue = useCallback(() => {
+    if (isActionPlayingRef.current || actionQueueRef.current.length === 0) return;
+    const nextAction = actionQueueRef.current.shift();
+    if (nextAction) {
+      isActionPlayingRef.current = true;
+      setAction(nextAction);
+    }
+  }, []);
 
   // Listener para acciones disparadas desde Avatar Studio o automatizaciones
   useEffect(() => {
     const handler = (e: Event) => {
       const detail = (e as CustomEvent).detail;
-      setAction(detail?.action || null);
+      const act = detail?.action || null;
+      if (act) {
+        actionQueueRef.current.push(act);
+        processActionQueue();
+      } else {
+        // null explícito significa abortar todo y limpiar
+        actionQueueRef.current = [];
+        isActionPlayingRef.current = false;
+        setAction(null);
+      }
     };
     const endHandler = () => {
+      isActionPlayingRef.current = false;
       setAction(null);
+      // Fallback: revisar la cola en el siguiente frame por si hay más
+      setTimeout(processActionQueue, 50);
     };
     window.addEventListener('nova-action', handler);
     window.addEventListener('nova-action-ended', endHandler);
@@ -2893,7 +2931,7 @@ ${sessionLog}
       window.removeEventListener('nova-animation-ended', endHandler);
       window.removeEventListener('nova-stop-animation', endHandler);
     };
-  }, []);
+  }, [processActionQueue]);
 
   // Listener para interacciones físicas estilo VR-Hot
   useEffect(() => {
@@ -4622,13 +4660,26 @@ ${sessionLog}
                   } else if (fc.name === 'switchAvatar') {
                     const { avatarName, reason } = fc.args as any;
                     console.log('🎭 [Nova Tool] switchAvatar:', avatarName, 'reason:', reason);
-                    const modelUrl = avatarName === 'Nova Anime' ? '/models/nova-avatar.glb' : '/models/grokani_lipsync.glb';
 
-                    if (updateAvatar) {
-                      updateAvatar({
-                        modelUrl,
-                        name: avatarName
-                      });
+                    // Resolver URL: primero built-ins, luego skins personalizadas del usuario
+                    let resolvedUrl: string | null = null;
+                    const nameLower = (avatarName || '').toLowerCase().trim();
+                    if (nameLower.includes('anime') || nameLower.includes('nova anime')) {
+                      resolvedUrl = '/models/nova-avatar.glb';
+                    } else if (nameLower.includes('anie') || nameLower.includes('chafa')) {
+                      resolvedUrl = '/models/anichafa.glb';
+                    } else if (nameLower.includes('grokani') || nameLower.includes('grok')) {
+                      resolvedUrl = '/models/grokani_lipsync.glb';
+                    } else {
+                      // Buscar en la biblioteca de skins personalizadas por nickname o fileName
+                      const customRes = await modelStore.loadModelByNickname(avatarName);
+                      if (customRes) {
+                        resolvedUrl = customRes.url;
+                      }
+                    }
+
+                    if (resolvedUrl && updateAvatar) {
+                      updateAvatar({ modelUrl: resolvedUrl, name: avatarName });
                     }
 
                     const activeContexts = AvatarLearningService.detectContext(lastUserQuery.current || '');
@@ -4636,8 +4687,31 @@ ${sessionLog}
                       AvatarLearningService.recordInteraction(avatarName, ctx.type, ctx.value, true);
                     });
 
-                    addMessage({ text: `🎭 Cambié mi apariencia a *${avatarName}* (${reason || 'cambio de contexto'}).`, sender: 'ai' });
-                    toolResult = `Avatar successfully switched to ${avatarName}. Reason: ${reason}`;
+                    addMessage({ text: resolvedUrl
+                      ? `🎭 Cambié mi apariencia a *${avatarName}* (${reason || 'cambio de contexto'}).`
+                      : `❌ No encontré la skin "${avatarName}". Verifica que esté guardada en el Avatar Studio.`, sender: 'ai' });
+
+                    // Inyectar ficha del personaje si existe (para que Nova adopte la personalidad)
+                    let avatarContextBlock = '';
+                    if (resolvedUrl) {
+                      // Para skins personalizadas, buscar el fileName correspondiente
+                      const allModels = await modelStore.getAllSavedModels();
+                      const matchedModel = allModels.find(m =>
+                        (m.profile?.displayName?.toLowerCase() === avatarName.toLowerCase()) ||
+                        m.fileName.toLowerCase().includes(avatarName.toLowerCase())
+                      );
+                      if (matchedModel) {
+                        avatarContextBlock = buildAvatarContextBlock(matchedModel.fileName);
+                        const profile = getAvatarProfile(matchedModel.fileName);
+                        if (profile.greeting) {
+                          addMessage({ text: profile.greeting, sender: 'ai' });
+                        }
+                      }
+                    }
+
+                    toolResult = resolvedUrl
+                      ? `Avatar successfully switched to ${avatarName}. Reason: ${reason}${avatarContextBlock ? '\n\n' + avatarContextBlock : ''}`
+                      : `Avatar "${avatarName}" not found in the library.`;
                   } else if (fc.name === 'controlCamera') {
                     const { view } = fc.args as any;
                     const targetView = (view || 'default').toLowerCase().trim();
@@ -5253,10 +5327,19 @@ ${sessionLog}
               if (matchAction) {
                 const detectedAction = matchAction[1].toUpperCase();
                 console.log('🤸‍♀️ ACTION DETECTED:', detectedAction);
-                setAction(detectedAction); // Necesitamos declarar este estado
+                
+                // Poner la acción en la cola para que se ejecuten una tras otra
+                actionQueueRef.current.push(detectedAction);
+                processActionQueue();
 
-                // Auto-reset acción después de unos segundos
-                setTimeout(() => setAction(null), 3000);
+                // Fallback por si la animación nunca emite el evento ended
+                setTimeout(() => {
+                  if (action === detectedAction) {
+                    isActionPlayingRef.current = false;
+                    setAction(null);
+                    processActionQueue();
+                  }
+                }, 4000);
 
                 cleanText = cleanText.replace(actionRegex, '');
               }
@@ -5938,7 +6021,9 @@ ${sessionLog}
               }
 
               // Backoff base: 1.5s * 2^(intento-1), cap en 20s
-              let backoffMs = Math.min(1500 * Math.pow(2, reconnectAttemptRef.current - 1), 20000);
+              // 🔄 Backoff base: 2500ms * 2^(intento-1), cap en 20s
+              // (subido de 1500ms para dar tiempo al WebSocket a estabilizarse)
+              let backoffMs = Math.min(2500 * Math.pow(2, reconnectAttemptRef.current - 1), 20000);
 
               // Error 1011 (servicio no disponible / sesión zombie) o reintentos repetidos:
               // Rotar a la siguiente clave API de Gemini si hay claves auxiliares configuradas
@@ -6023,12 +6108,30 @@ ${sessionLog}
               functionDeclarations: [
                 {
                   name: "switchAvatar",
-                  description: "Cambia tu avatar 3D visible actualmente. Úsalo ÚNICAMENTE cuando el usuario te pida EXPLÍCITAMENTE cambiar de avatar (ej: 'cambia a Grokani', 'ponte el avatar anime', 'cambia de mono'). NUNCA lo cambies por decisión propia sin que el usuario te lo haya solicitado directamente.",
+                  description: (() => {
+                    const builtIn = ['Grokani', 'Nova Anime', 'Anie Chafa'];
+                    const nicknames = getAllAvatarNicknames();
+                    const customNames = Object.values(nicknames);
+                    const allNames = [...builtIn, ...customNames].filter((v, i, a) => a.indexOf(v) === i);
+                    const customBlock = customNames.length > 0
+                      ? ` Skins personalizadas del usuario: ${customNames.map(n => `"${n}"`).join(', ')}.`
+                      : '';
+                    return `Cambia tu avatar o skin 3D actualmente visible. \u00dasalo cuando el usuario te pida cambiar de avatar o skin (ej: 'cambia a Grokani', 'carga la skin Sakura', 'pon mi waifu favorita'). Nunca cambies por tu propia decisi\u00f3n. Skins disponibles: ${allNames.map(n => `"${n}"`).join(', ')}.${customBlock}`;
+                  })(),
                   parameters: {
                     type: Type.OBJECT,
                     properties: {
-                      avatarName: { type: Type.STRING, enum: ["Grokani", "Nova Anime"], description: "El nombre del avatar solicitado por el usuario." },
-                      reason: { type: Type.STRING, description: "Breve explicación de por qué cambias." }
+                      avatarName: {
+                        type: Type.STRING,
+                        description: (() => {
+                          const builtIn = ['Grokani', 'Nova Anime', 'Anie Chafa'];
+                          const nicknames = getAllAvatarNicknames();
+                          const customNames = Object.values(nicknames);
+                          const allNames = [...builtIn, ...customNames].filter((v, i, a) => a.indexOf(v) === i);
+                          return `Nombre exacto del avatar o skin a cargar. Opciones: ${allNames.map(n => `"${n}"`).join(', ')}.`;
+                        })()
+                      },
+                      reason: { type: Type.STRING, description: "Breve explicaci\u00f3n de por qu\u00e9 cambias." }
                     },
                     required: ["avatarName"]
                   }
@@ -6633,7 +6736,8 @@ ${state.avatar.voiceTone ? `\n- TONO DE VOZ: ${state.avatar.voiceTone}` : ''}${s
         // Detectar si el frame actual contiene voz humana real a 16kHz nativo
         const speechInfo = isHumanSpeechFrame(rawInput, 16000);
         // 🛡️ Umbral alto para ignorar ruido ambiente/ventiladores (era 8% → subido a 20%)
-        const isSpeechFrame = speechInfo.isSpeech || (volumePercent > 20 && speechInfo.energy > 0.025);
+        // 🛡️ Umbral más exigente: requiere volumen >28% Y energía >0.035 para no disparar con ruido ambiente
+        const isSpeechFrame = speechInfo.isSpeech || (volumePercent > 28 && speechInfo.energy > 0.035);
         if (isSpeechFrame) {
           lastHumanSpeechTime = nowMs;
         }
@@ -6665,7 +6769,9 @@ ${state.avatar.voiceTone ? `\n- TONO DE VOZ: ${state.avatar.voiceTone}` : ''}${s
               isUserSpeakingActiveRef.current = false;
             }, 1000);
 
-            if (speechConsecutiveFramesRef.current >= 3 || (volumePercent > 20 && speechConsecutiveFramesRef.current >= 2)) {
+            // 🛡️ Barge-in más robusto: requiere 5 frames consecutivos (o 3 si volumen muy alto >40%)
+            // Esto evita que ruidos cortos (clics, golpes) interrumpan a Nova
+            if (speechConsecutiveFramesRef.current >= 5 || (volumePercent > 40 && speechConsecutiveFramesRef.current >= 3)) {
               console.log('🛑 [Voice Barge-In] Usuario interrumpió con voz deliberada (RMS:', rms.toFixed(3), ')');
               stopAiAudio(true); // Detiene de inmediato el audio y restaura isAiSpeakingRef = false
               speechConsecutiveFramesRef.current = 0;
@@ -7126,12 +7232,30 @@ ${state.avatar.voiceTone ? `\n- TONO DE VOZ: ${state.avatar.voiceTone}` : ''}${s
             functionDeclarations: [
               {
                 name: "switchAvatar",
-                description: "Cambia tu avatar 3D visible actualmente. Úsalo cuando el usuario te lo pida o cuando sientas que un cambio de avatar se adapta mejor al contexto de la conversación (ej: 'Grokani' o 'Nova Anime').",
+                description: (() => {
+                  const builtIn = ['Grokani', 'Nova Anime', 'Anie Chafa'];
+                  const nicknames = getAllAvatarNicknames();
+                  const customNames = Object.values(nicknames);
+                  const allNames = [...builtIn, ...customNames].filter((v, i, a) => a.indexOf(v) === i);
+                  const customBlock = customNames.length > 0
+                    ? ` Skins personalizadas: ${customNames.map(n => `"${n}"`).join(', ')}.`
+                    : '';
+                  return `Cambia tu avatar o skin 3D. \u00dasalo cuando el usuario te pida cambiar de apariencia o skin. Skins disponibles: ${allNames.map(n => `"${n}"`).join(', ')}.${customBlock}`;
+                })(),
                 parameters: {
                   type: "OBJECT",
                   properties: {
-                    avatarName: { type: "STRING", description: "El nombre del avatar: 'Grokani' o 'Nova Anime'." },
-                    reason: { type: "STRING", description: "Breve explicación de por qué cambias." }
+                    avatarName: {
+                      type: "STRING",
+                      description: (() => {
+                        const builtIn = ['Grokani', 'Nova Anime', 'Anie Chafa'];
+                        const nicknames = getAllAvatarNicknames();
+                        const customNames = Object.values(nicknames);
+                        const allNames = [...builtIn, ...customNames].filter((v, i, a) => a.indexOf(v) === i);
+                        return `Nombre del avatar o skin. Opciones: ${allNames.map(n => `"${n}"`).join(', ')}.`;
+                      })()
+                    },
+                    reason: { type: "STRING", description: "Breve explicaci\u00f3n de por qu\u00e9 cambias." }
                   },
                   required: ["avatarName"]
                 }
@@ -7357,13 +7481,23 @@ ${state.avatar.voiceTone ? `\n- TONO DE VOZ: ${state.avatar.voiceTone}` : ''}${s
             const args: any = call.args;
             const avatarName = args.avatarName;
             const reason = args.reason;
-            const modelUrl = avatarName === 'Nova Anime' ? '/models/nova-avatar.glb' : '/models/grokani_lipsync.glb';
 
-            if (updateAvatar) {
-              updateAvatar({
-                modelUrl,
-                baseModel: avatarName
-              });
+            // Resolver URL: primero built-ins, luego skins personalizadas del usuario
+            let resolvedUrl2: string | null = null;
+            const nameLower2 = (avatarName || '').toLowerCase().trim();
+            if (nameLower2.includes('anime') || nameLower2.includes('nova anime')) {
+              resolvedUrl2 = '/models/nova-avatar.glb';
+            } else if (nameLower2.includes('anie') || nameLower2.includes('chafa')) {
+              resolvedUrl2 = '/models/anichafa.glb';
+            } else if (nameLower2.includes('grokani') || nameLower2.includes('grok')) {
+              resolvedUrl2 = '/models/grokani_lipsync.glb';
+            } else {
+              const customRes2 = await modelStore.loadModelByNickname(avatarName);
+              if (customRes2) resolvedUrl2 = customRes2.url;
+            }
+
+            if (resolvedUrl2 && updateAvatar) {
+              updateAvatar({ modelUrl: resolvedUrl2, baseModel: avatarName });
             }
 
             const activeContexts = AvatarLearningService.detectContext(text);
@@ -7371,7 +7505,9 @@ ${state.avatar.voiceTone ? `\n- TONO DE VOZ: ${state.avatar.voiceTone}` : ''}${s
               AvatarLearningService.recordInteraction(avatarName, ctx.type, ctx.value, true);
             });
 
-            aiText = `(Cambiando mi apariencia a ${avatarName}...)`;
+            aiText = resolvedUrl2
+              ? `(Cambiando mi apariencia a ${avatarName}...)`
+              : `(No encontré la skin "${avatarName}". ¿Está guardada en el Avatar Studio con ese nombre?)`;
           }
 
           if (call.name === 'controlBody') {

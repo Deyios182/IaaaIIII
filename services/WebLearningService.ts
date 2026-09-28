@@ -53,7 +53,7 @@ export interface NovaSkill {
 export async function searchDuckDuckGo(query: string): Promise<string> {
     console.log('🔍 [WebSearch] Buscando:', query);
 
-    // ─── Motor 1: DuckDuckGo via allorigins proxy (resultados HTML reales) ───
+    // ─── Motor 1: DuckDuckGo HTML via allorigins proxy (resultados reales) ───
     try {
         const ddgUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}&kl=es-es`;
         const proxyUrl = `https://api.allorigins.win/get?url=${encodeURIComponent(ddgUrl)}`;
@@ -63,7 +63,6 @@ export async function searchDuckDuckGo(query: string): Promise<string> {
             const json = await res.json();
             const html: string = json?.contents || '';
 
-            // Extraer snippets de resultados (<a class="result__snippet">)
             const snippets: string[] = [];
             const titleRe = /class="result__a"[^>]*>([^<]+)<\/a>/g;
             const snippetRe = /class="result__snippet"[^>]*>([\s\S]*?)<\/a>/g;
@@ -91,12 +90,14 @@ export async function searchDuckDuckGo(query: string): Promise<string> {
         console.warn('[WebSearch] DDG HTML falló:', e.message);
     }
 
-    // ─── Motor 2: DuckDuckGo Instant Answer API (respuestas directas) ───
+    // ─── Motor 2: DuckDuckGo Instant Answer via allorigins proxy (CORS-safe) ───
     try {
-        const url = `https://api.duckduckgo.com/?q=${encodeURIComponent(query)}&format=json&no_html=1&skip_disambig=1`;
-        const res = await fetch(url, { signal: AbortSignal.timeout(6000) });
+        const ddgApiUrl = `https://api.duckduckgo.com/?q=${encodeURIComponent(query)}&format=json&no_html=1&skip_disambig=1`;
+        const proxyUrl2 = `https://api.allorigins.win/get?url=${encodeURIComponent(ddgApiUrl)}`;
+        const res = await fetch(proxyUrl2, { signal: AbortSignal.timeout(6000) });
         if (res.ok) {
-            const data = await res.json();
+            const json = await res.json();
+            const data = JSON.parse(json?.contents || '{}');
             const parts: string[] = [];
             if (data.AbstractText?.trim()) parts.push(data.AbstractText);
             if (data.Answer?.trim()) parts.push(data.Answer);
@@ -106,21 +107,22 @@ export async function searchDuckDuckGo(query: string): Promise<string> {
                 if (topics.length > 0) parts.push(...topics);
             }
             if (parts.length > 0) {
-                console.log(`✅ [WebSearch] DDG Instant: respuesta directa`);
+                console.log(`✅ [WebSearch] DDG Instant (proxied): respuesta directa`);
                 return parts.join('\n');
             }
         }
     } catch (e: any) {
-        console.warn('[WebSearch] DDG Instant falló:', e.message);
+        console.warn('[WebSearch] DDG Instant proxied falló:', e.message);
     }
 
     // ─── Motor 3: OpenRouter AI fallback (responde desde su conocimiento) ───
     const openRouterKey = (import.meta as any).env?.VITE_OPENROUTER_API_KEY;
     if (openRouterKey) {
+        // Modelos gratuitos actualizados y verificados en OpenRouter (Sep 2025)
         const FREE_MODELS_FAST = [
-            'deepseek/deepseek-v4-flash-0731:free', // DeepSeek V4 Flash — rápido
-            'qwen/qwen3.8-27b:free',            // Qwen3.8 27B — fallback
-            'google/gemma-4-31b-it:free'        // Gemma 4 31B — calidad
+            'google/gemma-3-27b-it:free',        // Gemma 3 27B — más disponible
+            'qwen/qwen3-235b-a22b:free',          // Qwen3 235B — alta calidad
+            'deepseek/deepseek-chat-v3-0324:free' // DeepSeek Chat V3 — sólido
         ];
 
         console.log('[WebSearch] Usando OpenRouter como fallback para:', query);
@@ -145,6 +147,11 @@ export async function searchDuckDuckGo(query: string): Promise<string> {
                     }),
                     signal: AbortSignal.timeout(10000)
                 });
+                if (res.status === 429) {
+                    console.warn(`[WebSearch] OpenRouter ${model} → 429 (rate limit), saltando al siguiente`);
+                    await new Promise(r => setTimeout(r, 500));
+                    continue;
+                }
                 if (res.ok) {
                     const data = await res.json();
                     const answer = data.choices?.[0]?.message?.content?.trim();
@@ -152,6 +159,8 @@ export async function searchDuckDuckGo(query: string): Promise<string> {
                         console.log(`✅ [WebSearch] OpenRouter respondió con ${model} (${answer.length} chars)`);
                         return `[IA] ${answer}`;
                     }
+                } else {
+                    console.warn(`[WebSearch] OpenRouter ${model} → ${res.status}`);
                 }
             } catch (e: any) {
                 console.warn(`[WebSearch] OpenRouter ${model} falló:`, e.message);
