@@ -25,9 +25,10 @@ const getDefaultState = (): AppState => ({
   userName: 'Usuario',
   knownPeople: [], // Se llenará dinámicamente al cambiar el nombre
   avatar: {
-    name: 'Grokani',
-    baseModel: 'Realista',
-    modelUrl: '/models/grokani_lipsync.glb', // ÚNICO modelo estable — no cambiar
+    name: 'Nova',
+    baseModel: 'PMX/3D',
+    modelUrl: '',
+
     hairStyle: 'Ondulado',
     hairColor: '#e2b464',
     outfit: 'Traje Futurista',
@@ -53,6 +54,7 @@ const getDefaultState = (): AppState => ({
     habits: []
   },
   selectedBrain: 'gemini-live', // Default: Gemini Live (nativo, rápido)
+  liveModelName: 'gemini-3.8-live', // Default oficial: Gemini 3.8 Live (baja latencia)
   localApiUrl: 'http://localhost:11434/v1',
   localModelName: 'qwen2.5:7b'
 });
@@ -92,7 +94,8 @@ const loadState = (): AppState => {
       }
 
       // MODELO DEFAULT: grokani_lipsync.glb si no hay uno válido
-      const CANONICAL_MODEL = '/models/grokani_lipsync.glb';
+      const CANONICAL_MODEL = '';
+
       const validModelUrl = (parsed.avatar?.modelUrl && !isBrokenUrl && !isCrashingModel)
         ? parsed.avatar.modelUrl
         : CANONICAL_MODEL;
@@ -128,6 +131,13 @@ const loadState = (): AppState => {
                 : p
             );
           }
+        })(),
+        liveModelName: (() => {
+          const m = parsed.liveModelName;
+          if (!m || m === 'gemini-2.5-flash-preview-native-audio-dialog' || m === 'gemini-2.5-pro-preview-native-audio-dialog' || m === 'gemini-3.1-flash-live') {
+            return 'gemini-3.8-live';
+          }
+          return m;
         })(),
         lastSessionTime: parsed.sessionStartTime || Date.now(),
         sessionStartTime: Date.now()
@@ -231,11 +241,13 @@ const AppContent: React.FC<{
           <Routes>
             <Route path="/" element={<></>} /> {/* Dummy route para el path '/' */}
             <Route path="/personalize" element={<Navigate to="/avatar-studio" />} />
-            <Route path="/voice" element={<VoiceSettings 
-              avatar={state.avatar} 
-              updateAvatar={updateAvatar} 
-              selectedBrain={state.selectedBrain} 
-              setSelectedBrain={(brain) => setState(p => ({ ...p, selectedBrain: brain }))} 
+            <Route path="/voice" element={<VoiceSettings
+              avatar={state.avatar}
+              updateAvatar={updateAvatar}
+              selectedBrain={state.selectedBrain}
+              setSelectedBrain={(brain) => setState(p => ({ ...p, selectedBrain: brain }))}
+              liveModelName={state.liveModelName || 'gemini-2.5-flash-preview-native-audio-dialog'}
+              setLiveModelName={(m) => setState(p => ({ ...p, liveModelName: m }))}
               localApiUrl={state.localApiUrl || 'http://localhost:11434/v1'}
               localModelName={state.localModelName || 'qwen2.5:7b'}
               updateLocalLLM={(url, model) => setState(p => ({ ...p, localApiUrl: url, localModelName: model }))}
@@ -283,7 +295,7 @@ const AppContent: React.FC<{
             {/* 🤖 Robot Gym — Sim-to-Real Simulation Environment */}
             <Route path="/gym" element={
               <Suspense fallback={
-                <div style={{ display:'flex', alignItems:'center', justifyContent:'center', height:'100vh', background:'#020617', color:'#94a3b8', fontFamily:'monospace', fontSize:'14px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', height: '100vh', background: '#020617', color: '#94a3b8', fontFamily: 'monospace', fontSize: '14px' }}>
                   ⏳ Cargando Robot Gym...
                 </div>
               }>

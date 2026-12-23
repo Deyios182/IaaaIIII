@@ -15,7 +15,7 @@ $condition = New-Object System.Windows.Automation.PropertyCondition(
 # Buscar en todo el árbol (puede ser lento, limitamos a la primera coincidencia que sea clickeable)
 $element = $rootElement.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $condition)
 
-if ($element -ne $null) {
+if ($null -ne $element) {
     try {
         $rect = $element.Current.BoundingRectangle
         $result = @{

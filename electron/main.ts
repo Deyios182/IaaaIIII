@@ -1,9 +1,23 @@
-import { app, BrowserWindow, globalShortcut, Tray, Menu, nativeImage, desktopCapturer, screen, ipcMain, shell, Notification, clipboard } from 'electron';
+import { app, BrowserWindow, globalShortcut, Tray, Menu, nativeImage, desktopCapturer, screen, ipcMain, shell, Notification, clipboard, powerMonitor } from 'electron';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { exec, execSync } from 'child_process';
 import os from 'os';
 import fs from 'fs';
+
+// ── ACELERACIÓN POR HARDWARE Y FORZADO DE TARJETA DE VIDEO DEDICADA ──
+// Fuerza a Chromium/Electron a usar la GPU dedicada (NVIDIA / AMD) en lugar de la CPU/iGPU
+app.commandLine.appendSwitch('ignore-gpu-blocklist');
+app.commandLine.appendSwitch('enable-gpu-rasterization');
+app.commandLine.appendSwitch('enable-zero-copy');
+app.commandLine.appendSwitch('enable-accelerated-video-decode');
+app.commandLine.appendSwitch('enable-accelerated-2d-canvas');
+app.commandLine.appendSwitch('enable-features', 'VaapiVideoDecoder,CanvasOopRasterization,WebGPU');
+// Fuerza a Windows a preferir la GPU de alto rendimiento para este proceso
+app.commandLine.appendSwitch('force_high_performance_gpu');
+// Desbloquear tasa de refresco a monitores de alta frecuencia (120Hz/144Hz/240Hz)
+app.commandLine.appendSwitch('disable-frame-rate-limit');
+app.commandLine.appendSwitch('max-gum-fps', '120');
 
 /**
  * Ejecuta un script PowerShell de forma SÍNCRONA escribiéndolo a un archivo
@@ -258,11 +272,11 @@ function createTray() {
 }
 
 function registerGlobalShortcuts() {
-    // ⚡ Alt+Space y F8: Atajo Global para Despertar / Toggle Llamada de Voz con Nova (Instantáneo)
+    // ⚡ Alt+Space, F8 y Alt+N: Atajos Globales para Push-to-Talk / Despertar / Toggle Llamada de Voz con Nova (Instantáneo)
     const registerCallToggle = (shortcut: string) => {
         try {
             globalShortcut.register(shortcut, () => {
-                console.log(`⚡ [GlobalShortcut] ${shortcut} detectado. Despertando a Nova...`);
+                console.log(`⚡ [GlobalShortcut] ${shortcut} detectado. Activando llamada de voz con Nova...`);
                 if (!win?.isVisible()) {
                     win?.show();
                 }
@@ -275,17 +289,8 @@ function registerGlobalShortcuts() {
     };
 
     registerCallToggle('Alt+Space');
+    registerCallToggle('Alt+N');
     registerCallToggle('F8');
-
-    // Alt+N para mostrar/ocultar Nova
-    globalShortcut.register('Alt+N', () => {
-        if (win?.isVisible()) {
-            win.hide();
-        } else {
-            win?.show();
-            win?.focus();
-        }
-    });
 
     // Ctrl+Shift+N para Toggle "Always on Top"
     globalShortcut.register('Ctrl+Shift+N', () => {
@@ -418,31 +423,6 @@ app.whenReady().then(() => {
         }));
     });
 
-    // Handler para Visual Grounding (Captura cruda + Cursor)
-    ipcMain.handle('system:capture-screen-frame', async () => {
-        try {
-            const primaryDisplay = screen.getPrimaryDisplay();
-            const { width, height } = primaryDisplay.size;
-            const sources = await desktopCapturer.getSources({
-                types: ['screen'],
-                thumbnailSize: { width, height }
-            });
-            const primarySource = sources[0]; 
-            const imageBase64 = primarySource.thumbnail.toDataURL();
-            const cursorPoint = screen.getCursorScreenPoint();
-            return {
-                success: true,
-                imageBase64,
-                cursorX: cursorPoint.x,
-                cursorY: cursorPoint.y,
-                timestamp: Date.now()
-            };
-        } catch (e) {
-            console.error('Error capturing screen frame:', e);
-            return { success: false, error: String(e) };
-        }
-    });
-
     // Handler para UI Automation: Buscar elemento nativo por Name
     ipcMain.handle('system:find-ui-element', async (_event: any, elementName: string) => {
         try {
@@ -486,23 +466,6 @@ app.whenReady().then(() => {
             });
         } catch (e) {
             return { Found: false, error: String(e) };
-        }
-    });
-
-    // Handler para Visual Grounding (RobotJS)
-    ipcMain.handle('system:mouse-click-precise', async (_event: any, coords: { x: number, y: number, description?: string }) => {
-        try {
-            console.log(`🎯 [RobotJS] Click preciso en X:${coords.x}, Y:${coords.y} (${coords.description || 'N/A'})`);
-            const robot = require('robotjs');
-            // Mover el mouse a las coordenadas
-            robot.moveMouseSmooth(coords.x, coords.y);
-            // Pequeña pausa antes de hacer clic para dar feedback visual nativo
-            await new Promise(r => setTimeout(r, 100));
-            robot.mouseClick();
-            return { success: true };
-        } catch (e) {
-            console.error('❌ Error en click preciso:', e);
-            return { success: false, error: String(e) };
         }
     });
 
@@ -1411,6 +1374,231 @@ app.whenReady().then(() => {
         } catch (e) {
             return { success: false, windows: [] };
         }
+    });
+
+    // 🎬 DESCARGAR VIDEO DESDE URL (Directo o vía yt-dlp) PARA TRACKING DE POSE EN AVATAR STUDIO
+    ipcMain.handle('system:download-video-from-url', async (_event: any, rawUrl: string) => {
+        try {
+            const url = (rawUrl || '').trim();
+            if (!url || !/^https?:\/\//i.test(url)) {
+                return { success: false, error: 'URL inválida. Debe comenzar con http:// o https://' };
+            }
+            const isDirectVideo = /\.(mp4|webm|mov|m4v)(\?.*)?$/i.test(url);
+            if (isDirectVideo) {
+                const resp = await fetch(url);
+                if (!resp.ok) {
+                    return { success: false, error: `Error HTTP ${resp.status} al descargar el video.` };
+                }
+                const arrayBuf = await resp.arrayBuffer();
+                return { success: true, buffer: new Uint8Array(arrayBuf), mimeType: resp.headers.get('content-type') || 'video/mp4' };
+            }
+
+            // Intentar con yt-dlp para enlaces de YouTube / TikTok / Instagram / X, etc.
+            const { execFile } = await import('child_process');
+            const os = await import('os');
+            const fs = await import('fs');
+            const path = await import('path');
+            const tmpFile = path.join(os.tmpdir(), `nova_vid_${Date.now()}.mp4`);
+
+            await new Promise<void>((resolve, reject) => {
+                execFile(
+                    'yt-dlp',
+                    ['-f', 'mp4/best[ext=mp4]/best', '--max-filesize', '120M', '-o', tmpFile, url],
+                    { timeout: 90000 },
+                    (err: any, _stdout: string, stderr: string) => {
+                        if (err) reject(new Error(stderr || err.message));
+                        else resolve();
+                    }
+                );
+            });
+
+            if (!fs.existsSync(tmpFile)) {
+                return { success: false, error: 'No se pudo generar el archivo temporal con yt-dlp.' };
+            }
+            const data = fs.readFileSync(tmpFile);
+            try { fs.unlinkSync(tmpFile); } catch { }
+            return { success: true, buffer: new Uint8Array(data), mimeType: 'video/mp4' };
+        } catch (e: any) {
+            const msg = e?.message || String(e);
+            const hint = msg.includes('ENOENT')
+                ? 'yt-dlp no está instalado en el sistema. Instala yt-dlp o usa un enlace directo .mp4/.webm.'
+                : msg;
+            return { success: false, error: hint };
+        }
+    });
+
+    // 🌐 BÚSQUEDA WEB DIRECTA DESDE NODE.JS (SIN CORS NI PROXIES EXTERNOS)
+    ipcMain.handle('system:web-search', async (_event: any, rawQuery: string) => {
+        try {
+            const query = (rawQuery || '').trim();
+            if (!query) return { success: false, error: 'Query vacía' };
+
+            const ddgUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}&kl=es-es`;
+            const resp = await fetch(ddgUrl, {
+                headers: {
+                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36',
+                    'Accept-Language': 'es-ES,es;q=0.9,en;q=0.8'
+                },
+                signal: AbortSignal.timeout(7000)
+            });
+            if (!resp.ok) {
+                return { success: false, error: `HTTP ${resp.status}` };
+            }
+            const html = await resp.text();
+            const decode = (s: string) => s
+                .replace(/<[^>]+>/g, '')
+                .replace(/&amp;/g, '&')
+                .replace(/&lt;/g, '<')
+                .replace(/&gt;/g, '>')
+                .replace(/&quot;/g, '"')
+                .replace(/&nbsp;/g, ' ')
+                .replace(/&#x27;/g, "'")
+                .replace(/\s+/g, ' ')
+                .trim();
+
+            const titles: string[] = [];
+            const snippets: string[] = [];
+            const titleRe = /class="result__a"[^>]*>([\s\S]*?)<\/a>/g;
+            const snippetRe = /class="result__snippet"[^>]*>([\s\S]*?)<\/a>/g;
+
+            let m: RegExpExecArray | null;
+            while ((m = titleRe.exec(html)) !== null && titles.length < 6) {
+                const t = decode(m[1]);
+                if (t) titles.push(t);
+            }
+            while ((m = snippetRe.exec(html)) !== null && snippets.length < 6) {
+                const sn = decode(m[1]);
+                if (sn.length > 15) snippets.push(sn);
+            }
+
+            if (snippets.length === 0 && titles.length === 0) {
+                return { success: false, error: 'Sin resultados en DuckDuckGo' };
+            }
+
+            const count = Math.max(titles.length, snippets.length);
+            const items: string[] = [];
+            for (let i = 0; i < Math.min(5, count); i++) {
+                const t = titles[i] ? `**${titles[i]}**\n` : '';
+                const s = snippets[i] || '';
+                items.push(`${t}${s}`.trim());
+            }
+
+            return { success: true, text: items.join('\n\n') };
+        } catch (e: any) {
+            return { success: false, error: e?.message || String(e) };
+        }
+    });
+
+    // 🧠 SENSOR DE CONTEXTO REAL DEL SO (para Motor de Rutinas / AutonomyEngine)
+    const fgScriptPath = path.join(os.tmpdir(), 'nova_fg_win.ps1');
+    const ensureFgScript = () => {
+        if (!fs.existsSync(fgScriptPath)) {
+            const psBody = `
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public class NovaFgWin {
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count);
+}
+"@
+$hwnd = [NovaFgWin]::GetForegroundWindow()
+if ($hwnd -eq [IntPtr]::Zero) { Write-Output "||"; exit }
+[uint32]$procId = 0
+[void][NovaFgWin]::GetWindowThreadProcessId($hwnd, [ref]$procId)
+$sb = New-Object System.Text.StringBuilder 512
+[void][NovaFgWin]::GetWindowText($hwnd, $sb, 512)
+$proc = Get-Process -Id $procId -ErrorAction SilentlyContinue
+$name = if ($proc) { $proc.ProcessName } else { "" }
+$title = $sb.ToString() -replace "\`r|\`n", " "
+Write-Output "$name||$title"
+`;
+            fs.writeFileSync(fgScriptPath, psBody.trim(), 'utf8');
+        }
+    };
+
+    const getForegroundWindowInfo = (): Promise<{ activeApp: string; activeWindowTitle: string }> => {
+        return new Promise((resolve) => {
+            if (process.platform !== 'win32') {
+                resolve({ activeApp: '', activeWindowTitle: '' });
+                return;
+            }
+            try {
+                ensureFgScript();
+                exec(`powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${fgScriptPath}"`, { timeout: 3500 }, (err, stdout) => {
+                    if (err || !stdout) {
+                        resolve({ activeApp: '', activeWindowTitle: '' });
+                        return;
+                    }
+                    const [rawApp = '', ...titleParts] = stdout.trim().split('||');
+                    resolve({
+                        activeApp: rawApp.trim().toLowerCase(),
+                        activeWindowTitle: titleParts.join('||').trim()
+                    });
+                });
+            } catch {
+                resolve({ activeApp: '', activeWindowTitle: '' });
+            }
+        });
+    };
+
+    const getRunningAppNames = (): Promise<string[]> => {
+        return new Promise((resolve) => {
+            exec('tasklist /NH /FO CSV', { timeout: 3500 }, (error, stdout) => {
+                if (error || !stdout) {
+                    resolve([]);
+                    return;
+                }
+                const apps = stdout
+                    .split('\n')
+                    .filter(line => line.trim())
+                    .map(line => line.split(',')[0]?.replace(/"/g, '').replace(/\.exe$/i, '').toLowerCase())
+                    .filter(Boolean);
+                resolve([...new Set(apps)]);
+            });
+        });
+    };
+
+    const collectSystemContext = async () => {
+        const systemIdleSeconds = powerMonitor.getSystemIdleTime();
+        const [fg, runningApps] = await Promise.all([
+            systemIdleSeconds < 300 ? getForegroundWindowInfo() : Promise.resolve({ activeApp: '', activeWindowTitle: '' }),
+            getRunningAppNames()
+        ]);
+        return {
+            activeApp: fg.activeApp,
+            activeWindowTitle: fg.activeWindowTitle,
+            systemIdleSeconds,
+            runningApps,
+            timestamp: Date.now()
+        };
+    };
+
+    ipcMain.handle('system:get-context', async () => {
+        return collectSystemContext();
+    });
+
+    // Emitir snapshot de contexto cada 10s al renderer
+    let contextTickRunning = false;
+    const contextMonitorTimer = setInterval(async () => {
+        if (contextTickRunning || !win || win.isDestroyed()) return;
+        contextTickRunning = true;
+        try {
+            const ctx = await collectSystemContext();
+            if (win && !win.isDestroyed()) {
+                win.webContents.send('system:context-update', ctx);
+            }
+        } catch {
+            // Ignorar errores transitorios
+        } finally {
+            contextTickRunning = false;
+        }
+    }, 10000);
+
+    app.on('will-quit', () => {
+        clearInterval(contextMonitorTimer);
     });
 
     app.on('activate', () => {

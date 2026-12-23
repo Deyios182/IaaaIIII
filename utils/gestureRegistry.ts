@@ -411,7 +411,8 @@ export const STANDARD_GESTURES: GestureDefinition[] = [
   }
 ];
 
-import { animationStore } from './animationStore';
+import { animationStore, type StoredAnimation } from './animationStore';
+import { animationMemory } from '../services/AnimationMemoryService';
 
 export class GestureRegistry {
   private standardGestures: Map<string, GestureDefinition> = new Map();
@@ -748,6 +749,83 @@ export class GestureRegistry {
   }
 
   /**
+   * Selecciona inteligentemente una animación real de animationStore para la acción/contexto pedido,
+   * combinando relevancia semántica + afinidad aprendida + anti-repetición.
+   */
+  private smartPickStoredAnimation(rawAction: string, standardId: string): StoredAnimation | null {
+    const all = animationStore.getAll();
+    if (!all || all.length === 0) return null;
+
+    const isAskingIdle = standardId === 'idle' || rawAction === 'idle';
+    const def = this.standardGestures.get(standardId);
+    const targetCategory = def?.category || '';
+
+    // Palabras clave semánticas según la acción solicitada
+    const semanticKeywords: string[] = [rawAction, standardId];
+    if (def?.aliases) semanticKeywords.push(...def.aliases);
+    if (standardId === 'dance' || standardId === 'rhythm_bounce' || standardId === 'sing') {
+      semanticKeywords.push('dance', 'baile', 'kpop', 'hiphop', 'salsa', 'choreo', 'mmd', 'song', 'music');
+    } else if (standardId === 'celebrate' || standardId === 'happy' || standardId === 'clap') {
+      semanticKeywords.push('celebrate', 'happy', 'cheer', 'clap', 'joy', 'jump', 'festej');
+    } else if (standardId === 'flirt' || standardId === 'pose_sexy' || standardId === 'blow_kiss' || standardId === 'wink') {
+      semanticKeywords.push('sexy', 'flirt', 'kiss', 'wink', 'charm', 'coquet', 'pose');
+    } else if (standardId === 'wave' || standardId === 'bow') {
+      semanticKeywords.push('wave', 'bow', 'saludo', 'hola', 'greeting');
+    }
+
+    const candidates: Array<{ anim: StoredAnimation; score: number }> = [];
+
+    for (const anim of all) {
+      const aName = anim.name.toLowerCase();
+      if (!isAskingIdle && aName.includes('idle')) continue;
+      // Excluir archivos de pose/cámara parciales (ej. CamaraPose_*) de la selección automática de bailes/gestos
+      if (/camarapose|camerapose|camera_pose/i.test(aName)) continue;
+
+      const aTag = (anim.customTag || '').toLowerCase();
+      const aDisplay = (anim.displayName || '').toLowerCase();
+      const aCat = (anim.category || '').toLowerCase();
+      const aDesc = (anim.description || '').toLowerCase();
+      const aAssigned = (anim.assignedGesture || '').toLowerCase();
+
+      let baseRelevance = 0;
+
+      if (aAssigned === standardId || aAssigned === rawAction) {
+        baseRelevance += 11;
+      }
+      if (aTag && (aTag === standardId || aTag === rawAction)) {
+        baseRelevance += 10;
+      }
+      if (targetCategory && aCat && (aCat === targetCategory || (targetCategory === 'dance' && aCat === 'song'))) {
+        baseRelevance += 8;
+      }
+
+      // Coincidencia semántica en nombre, displayName o descripción
+      const hay = `${aName} ${aDisplay} ${aTag} ${aDesc}`;
+      for (const kw of semanticKeywords) {
+        if (kw.length >= 3 && hay.includes(kw.toLowerCase())) {
+          baseRelevance += 5;
+          break;
+        }
+      }
+
+      // También revisar triggers aprendidos en AnimationMemoryService
+      const mem = animationMemory.getEntry(anim.name);
+      if (mem?.learnedTriggers?.some(t => hay.includes(t.toLowerCase()) || t.toLowerCase().includes(standardId))) {
+        baseRelevance += 6;
+      }
+
+      if (baseRelevance > 0) {
+        const totalScore = animationMemory.scoreCandidate(anim.name, standardId, baseRelevance);
+        candidates.push({ anim, score: totalScore });
+      }
+    }
+
+    if (candidates.length === 0) return null;
+    candidates.sort((a, b) => b.score - a.score);
+    return candidates[0].anim;
+  }
+
+  /**
    * Despachador inteligente: resuelve si una acción solicitada por Nova o el usuario
    * debe reproducirse como un clip de animación real (si existe) o como gesto procedural estándar.
    */
@@ -762,11 +840,41 @@ export class GestureRegistry {
     const raw = actionName.toLowerCase().replace(/[\s-]/g, '_');
     const standardId = this.aliasMap.get(raw) || raw;
 
-    // 0. VERIFICAR OVERRIDE EXPLÍCITO DE ALTA CALIDAD (VMD / PACK ASIGNADO POR EL USUARIO)
+    // 0. Coincidencia EXACTA con una animación específica en AnimationStore (si Nova la pidió por nombre)
+    const exactStored = animationStore.getAll().find(a =>
+      a.name.toLowerCase().replace(/[\s-]/g, '_') === raw ||
+      (a.displayName && a.displayName.toLowerCase().replace(/[\s-]/g, '_') === raw) ||
+      (a.customTag && a.customTag.toLowerCase().replace(/[\s-]/g, '_') === raw)
+    );
+    if (exactStored) {
+      animationMemory.recordUsage(exactStored.name, standardId);
+      return {
+        type: 'clip',
+        name: exactStored.name,
+        duration: exactStored.duration,
+        isLoop: !!exactStored.loop,
+        priority: 10
+      };
+    }
+
+    // 1. Selección inteligente con rotación y aprendizaje entre todas las animaciones compatibles
+    const smartPicked = this.smartPickStoredAnimation(raw, standardId);
+    if (smartPicked) {
+      animationMemory.recordUsage(smartPicked.name, standardId);
+      return {
+        type: 'clip',
+        name: smartPicked.name,
+        duration: smartPicked.duration,
+        isLoop: !!smartPicked.loop,
+        priority: 10
+      };
+    }
+
+    // 2. Verificar override explícito (fallback si no estaba en candidates)
     const overrideName = this.gestureOverrides.get(standardId) || this.gestureOverrides.get(raw);
     if (overrideName) {
-      // 🔒 REGLA: Los gestos y bailes conscientes deben reproducirse 1 sola vez (no bucle infinito)
       const isLoop = overrideName.toLowerCase() === 'idle';
+      animationMemory.recordUsage(overrideName, standardId);
       return {
         type: 'clip',
         name: overrideName,
@@ -775,7 +883,7 @@ export class GestureRegistry {
       };
     }
 
-    // 1. Verificar si existe un clip de animación real de alta calidad en AnimationManager
+    // 3. Verificar si existe un clip de animación real pre-cargado en AnimationManager
     if (hasClipFn) {
       const capitalized = standardId.charAt(0).toUpperCase() + standardId.slice(1);
       const candidates = [
@@ -792,20 +900,21 @@ export class GestureRegistry {
       for (const cand of candidates) {
         if (hasClipFn(cand)) {
           const isLoop = cand.toLowerCase().includes('idle');
+          animationMemory.recordUsage(cand, standardId);
           return { type: 'clip', name: cand, isLoop };
         }
       }
 
-      // Probar coincidencia en animaciones custom registradas
       if (this.customAnimations.has(raw)) {
         const custom = this.customAnimations.get(raw)!;
         if (hasClipFn(custom.tag)) {
+          animationMemory.recordUsage(custom.tag, standardId);
           return { type: 'clip', name: custom.tag, duration: custom.duration };
         }
       }
     }
 
-    // 2. Si no hay clip real, caer de forma transparente y fluida en el gesto procedural estándar
+    // 4. Si no hay clip real, caer de forma transparente y fluida en el gesto procedural estándar
     const def = this.standardGestures.get(standardId);
 
     return {
@@ -817,7 +926,7 @@ export class GestureRegistry {
 
   /**
    * Genera el bloque de instrucciones dinámicas para el System Prompt de Gemini (Nova)
-   * Informa a Nova de todos los gestos estándar + todas las animaciones personalizadas agregadas.
+   * Informa a Nova de todos los gestos estándar + catálogo real de animaciones + preferencias aprendidas.
    */
   generatePromptContext(): string {
     const greetings = STANDARD_GESTURES.filter(g => g.category === 'greeting').map(g => `[DO:${g.id.toUpperCase()}] (${g.name})`).join(' | ');
@@ -828,10 +937,21 @@ export class GestureRegistry {
     const dances = STANDARD_GESTURES.filter(g => g.category === 'dance').map(g => `[DO:${g.id.toUpperCase()}] (${g.name})`).join(' | ');
 
     let customStr = '';
-    if (this.customAnimations.size > 0) {
+    const storedAll = animationStore.getAll().filter(a => !a.name.toLowerCase().includes('idle'));
+    if (storedAll.length > 0) {
+      const libraryItems = storedAll.slice(0, 28).map(a => {
+        const label = a.displayName || a.name;
+        const cat = a.category ? `[${a.category}]` : '';
+        const desc = a.description ? `: ${a.description.slice(0, 55)}` : '';
+        return `[DO:${a.name.toUpperCase()}] (${label}${cat ? ' ' + cat : ''}${desc})`;
+      });
+      customStr = `\n       - CATÁLOGO DE ANIMACIONES REALES DISPONIBLES (${storedAll.length} en total — úsalas para variar tus movimientos): ${libraryItems.join(' | ')}`;
+    } else if (this.customAnimations.size > 0) {
       const customTags = Array.from(new Set(Array.from(this.customAnimations.values()).map(c => c.tag.toUpperCase())));
       customStr = `\n       - ANIMACIONES ADICIONALES INSTALADAS: ${customTags.map(t => `[DO:${t}]`).join(' | ')}`;
     }
+
+    const memoryHint = animationMemory.getMemorySummaryForPrompt() + animationMemory.getShotSummaryForPrompt();
 
     return `
     REPERTORIO ESTÁNDAR DE GESTOS Y ANIMACIONES (TOTALMENTE ACTIVO Y DISPONIBLE):
@@ -841,10 +961,10 @@ export class GestureRegistry {
        - Emociones: ${emotions}
        - Coqueteo y Encanto: ${charms}
        - Posturas Corporales: ${body}
-       - Música y Baile: ${dances}${customStr}
+       - Música y Baile: ${dances}${customStr}${memoryHint}
 
-    REGLA: Usa estas acciones con naturalidad mientras hablas o escuchas música para dar vida a tu cuerpo 3D.
-    Si el usuario pone música o te pide bailar, usa [DO:DANCE], [DO:RHYTHM_BOUNCE] o [DO:SING]. El sistema sincroniza automáticamente tu movimiento al ritmo de la música.
+    REGLA: Usa estas acciones con naturalidad y VARIEDAD mientras hablas o escuchas música para dar vida a tu cuerpo 3D (el sistema rota automáticamente entre tus animaciones compatibles para no repetir siempre la misma).
+    Si el usuario te dice que recuerdes usar cierta animación para una situación, usa la herramienta 'rememberAnimation' para guardarlo en tu memoria permanente.
     `;
   }
 }

@@ -41,6 +41,7 @@ export interface StoredAnimation {
   legCalibration?: LegCalibrationData; // Parámetros IK de piernas para animaciones VMD
   displayName?: string;   // Nombre amigable en español/inglés (ej: "Baile Gokuraku") para facilitar identificación de nombres en chino
   category?: string;      // Categoría: 'dance' | 'greeting' | 'reaction' | 'charm' | 'song' | 'body' | 'other'
+  description?: string;   // Descripción semántica de qué hace la animación (para que Nova sea consciente y la use contextualmente)
   assignedGesture?: string; // ID del gesto procedural al que sustituye (ej: 'wave', 'dance', 'bow')
   loop?: boolean;         // Reproducción en bucle continuo
   cameraMode?: 'vmd' | 'dynamic' | 'free' | 'full' | 'face'; // Modo de cámara preferido
@@ -217,6 +218,7 @@ export const animationStore = {
               legCalibration: meta.legCalibration,
               displayName: meta.displayName,
               category: meta.category,
+              description: meta.description,
               assignedGesture: meta.assignedGesture,
               loop: !!meta.loop,
               cameraMode: meta.cameraMode,
@@ -287,12 +289,17 @@ export const animationStore = {
         posePreset: a.posePreset, audioFileName: a.audioFileName,
         cameraFileName: a.cameraFileName, hasCamera: a.hasCamera, useCamera: a.useCamera,
         legCalibration: a.legCalibration,
-        displayName: a.displayName, category: a.category, assignedGesture: a.assignedGesture,
-        loop: a.loop, cameraMode: a.cameraMode, boneOffsets: a.boneOffsets
+        displayName: a.displayName, category: a.category, description: a.description, assignedGesture: a.assignedGesture,
+        loop: a.loop, cameraMode: a.cameraMode, boneOffsets: a.boneOffsets, extraMotions: a.extraMotions
       }));
 
       localStorage.setItem('nova_animations_meta', JSON.stringify(meta));
     } catch (e) { }
+  },
+
+  /** Actualizar la descripción semántica de una animación */
+  updateDescription(animName: string, description: string) {
+    this.updateMeta(animName, { description: description.trim() || undefined });
   },
 
   /** Alternar bucle continuo para una animación */
@@ -451,21 +458,67 @@ export const animationStore = {
     }
   },
 
+  /** Eliminar todas las animaciones guardadas */
+  async clearAll() {
+    for (const anim of loadedAnimations) {
+      if (anim.url?.startsWith('blob:')) URL.revokeObjectURL(anim.url);
+      if (anim.audioUrl?.startsWith('blob:')) URL.revokeObjectURL(anim.audioUrl);
+      if (anim.cameraUrl?.startsWith('blob:')) URL.revokeObjectURL(anim.cameraUrl);
+      if (anim.facialUrl?.startsWith('blob:')) URL.revokeObjectURL(anim.facialUrl);
+    }
+    loadedAnimations = [];
+    localStorage.removeItem('nova_animations_meta');
+    notify();
+
+    try {
+      const db = await getDB();
+      const tx = db.transaction([STORE_NAME, AUDIO_STORE_NAME, CAMERA_STORE_NAME, FACIAL_STORE_NAME], 'readwrite');
+      tx.objectStore(STORE_NAME).clear();
+      tx.objectStore(AUDIO_STORE_NAME).clear();
+      tx.objectStore(CAMERA_STORE_NAME).clear();
+      tx.objectStore(FACIAL_STORE_NAME).clear();
+    } catch (err) {
+      console.error("Error limpiando IndexedDB:", err);
+    }
+  },
+
   get(name: string): StoredAnimation | undefined {
     if (!name) return undefined;
-    const clean = name.toLowerCase().trim().replace(/[\s-_]+/g, '');
+    // Sanitización robusta: normaliza tildes, convierte a minúsculas y remueve puntuación/espacios
+    const sanitize = (s: string) =>
+      s.toLowerCase()
+       .normalize('NFD')
+       .replace(/[\u0300-\u036f]/g, '') // eliminar tildes
+       .replace(/[^a-z0-9]/g, '');       // conservar solo caracteres alfanuméricos
+
+    const clean = sanitize(name);
+    if (!clean) return undefined;
+
     return loadedAnimations.find(a => {
-      const aName = a.name.toLowerCase().replace(/[\s-_]+/g, '');
-      const aTag = a.customTag?.toLowerCase().replace(/[\s-_]+/g, '');
-      const aGest = a.assignedGesture?.toLowerCase().replace(/[\s-_]+/g, '');
-      return a.name === name || aName === clean || (aTag && aTag === clean) || (aGest && aGest === clean);
+      const aName = sanitize(a.name);
+      const aDisplay = a.displayName ? sanitize(a.displayName) : '';
+      const aTag = a.customTag ? sanitize(a.customTag) : '';
+      const aGest = a.assignedGesture ? sanitize(a.assignedGesture) : '';
+
+      return a.name === name ||
+             aName === clean ||
+             (aDisplay && aDisplay === clean) ||
+             (aTag && aTag === clean) ||
+             (aGest && aGest === clean) ||
+             (aName.length >= 3 && clean.length >= 3 && (aName.includes(clean) || clean.includes(aName))) ||
+             (aDisplay.length >= 3 && clean.length >= 3 && (aDisplay.includes(clean) || clean.includes(aDisplay)));
+             (aTag.length >= 3 && (aTag.includes(clean) || clean.includes(aTag)));
     });
   },
 
   getByTag(tag: string): StoredAnimation | undefined {
     if (!tag) return undefined;
-    const clean = tag.toLowerCase().trim().replace(/[\s-_]+/g, '');
-    return loadedAnimations.find(a => a.customTag?.toLowerCase().replace(/[\s-_]+/g, '') === clean);
+    const clean = tag.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]/g, '');
+    if (!clean) return undefined;
+    return loadedAnimations.find(a => {
+      const aTag = a.customTag?.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]/g, '');
+      return aTag === clean || (aTag && aTag.includes(clean));
+    });
   },
 
   async getFileBuffer(name: string): Promise<ArrayBuffer | null> {

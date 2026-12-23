@@ -10,13 +10,14 @@
  *  - Autocalibra la altura y mide la distancia hips-to-foot de forma relativa.
  */
 
-import React, { useRef, useMemo, useEffect } from 'react';
+import React, { useRef, useMemo, useEffect, useState } from 'react';
 import { useFrame } from '@react-three/fiber';
 import { RigidBody, CuboidCollider, RapierRigidBody } from '@react-three/rapier';
 import { useGLTF } from '@react-three/drei';
 import * as THREE from 'three';
 import { JointCommand, JointName, TelemetryFrame, INMOOV_JOINT_LIMITS } from './types/gym.types';
 import { useGymTelemetry } from './hooks/useGymTelemetry';
+import { loadPMXModel } from '../utils/pmxLoader';
 
 // ─────────────────────────────────────────────────────────────────────────────
 const DAMPING_PER_SEC = 0.4;   // Amortiguación angular
@@ -60,19 +61,65 @@ const AXES: Partial<Record<JointName, THREE.Vector3>> = {
 
 // ─────────────────────────────────────────────────────────────────────────────
 
-export default function RobotAvatar({
-  commandQueueRef, onTelemetry,
-  initialPosition = [0, 0.02, 0],
-  activeModelUrl = '/models/grokani_lipsync.glb',
-}: RobotAvatarProps) {
-  const { buildTelemetryFrame, resetEpisode } = useGymTelemetry();
-  
-  // Aislamiento mediante query param
+const DEFAULT_GLB_URL = '/models/Eucaly%20skin%202_by_DtDog_1ed1498cb959dbf986ba58b149d81003/Eucaly%20skin%202/Eucaly%20skin%202.glb';
+
+export default function RobotAvatar(props: RobotAvatarProps) {
+  const activeUrl = props.activeModelUrl || DEFAULT_GLB_URL;
+  const lower = activeUrl.toLowerCase();
+  const isDirectGltf = (lower.includes('.glb') || lower.includes('.gltf') || lower.includes('.vrm')) &&
+    !lower.includes('.zip') && !lower.includes('.rar') && !lower.includes('.7z') && !lower.includes('.pmx') && !lower.includes('.pmd');
+
+  if (isDirectGltf) {
+    return <GltfRobotAvatar {...props} activeModelUrl={activeUrl} />;
+  }
+  return <PmxRobotAvatar {...props} activeModelUrl={activeUrl} />;
+}
+
+function GltfRobotAvatar(props: RobotAvatarProps & { activeModelUrl: string }) {
   const gymModelUrl = useMemo(() => {
-    return `${activeModelUrl}?gym=true`;
-  }, [activeModelUrl]);
+    const url = props.activeModelUrl;
+    return url.includes('?') ? `${url}&gym=true` : `${url}?gym=true`;
+  }, [props.activeModelUrl]);
 
   const { scene, animations } = useGLTF(gymModelUrl) as any;
+  return <RobotAvatarBody {...props} scene={scene} animations={animations} />;
+}
+
+function PmxRobotAvatar(props: RobotAvatarProps & { activeModelUrl: string }) {
+  const [pmxData, setPmxData] = useState<{ scene: THREE.Group; animations: THREE.AnimationClip[] } | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    loadPMXModel(props.activeModelUrl)
+      .then((res) => {
+        if (!cancelled) {
+          setPmxData({ scene: res.scene, animations: res.animations || [] });
+        }
+      })
+      .catch((err) => {
+        console.error('❌ [RobotAvatar] Error cargando modelo PMX en Gym:', err);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [props.activeModelUrl]);
+
+  if (!pmxData) return null;
+  return <RobotAvatarBody {...props} scene={pmxData.scene} animations={pmxData.animations} />;
+}
+
+interface RobotAvatarBodyProps extends RobotAvatarProps {
+  scene: THREE.Object3D;
+  animations?: THREE.AnimationClip[];
+}
+
+function RobotAvatarBody({
+  commandQueueRef, onTelemetry,
+  initialPosition = [0, 0.02, 0],
+  scene,
+  animations,
+}: RobotAvatarBodyProps) {
+  const { buildTelemetryFrame, resetEpisode } = useGymTelemetry();
 
   // ── DESACTIVAR FRUSTUM CULLING ─────────────────────────────────────────────
   // Esto evita que las mallas del pelo, falda o extremidades desaparezcan (culling)
@@ -110,10 +157,10 @@ export default function RobotAvatar({
         const nl = name.toLowerCase();
         
         if (side === 'l') {
-          const isL = nl.includes('left') || nl.includes('_l_') || nl.includes('.l') || nl.startsWith('l') || nl.includes('mixamorigleft');
+          const isL = nl.includes('left') || nl.includes('_l_') || nl.includes('.l') || nl.startsWith('l') || nl.includes('mixamorigleft') || nl.includes('左');
           if (!isL) return false;
         } else if (side === 'r') {
-          const isR = nl.includes('right') || nl.includes('_r_') || nl.includes('.r') || nl.startsWith('r') || nl.includes('mixamorigright');
+          const isR = nl.includes('right') || nl.includes('_r_') || nl.includes('.r') || nl.startsWith('r') || nl.includes('mixamorigright') || nl.includes('右');
           if (!isR) return false;
         }
 
@@ -124,34 +171,34 @@ export default function RobotAvatar({
     };
 
     const mappedBones = {
-      hips:       findBone(null, ['hips', 'pelvis', 'root']),
-      spine:      findBone(null, ['spine', 'torso'], ['1', '2', 'chest']),
-      neck:       findBone(null, ['neck']),
-      head:       findBone(null, ['head']),
-      lShoulder:  findBone('l', ['shoulder', 'clavicle']),
-      rShoulder:  findBone('r', ['shoulder', 'clavicle']),
-      lUpperArm:  findBone('l', ['upperarm', 'uparm', 'arm'], ['fore', 'lower', 'hand', 'shoulder']),
-      lForearm:   findBone('l', ['forearm', 'lowerarm', 'fore', 'arm'], ['upper', 'up', 'shoulder', 'hand']),
-      lHand:      findBone('l', ['hand'], ['thumb', 'index', 'middle', 'ring', 'pinky', 'arm']),
-      rUpperArm:  findBone('r', ['upperarm', 'uparm', 'arm'], ['fore', 'lower', 'hand', 'shoulder']),
-      rForearm:   findBone('r', ['forearm', 'lowerarm', 'fore', 'arm'], ['upper', 'up', 'shoulder', 'hand']),
-      rHand:      findBone('r', ['hand'], ['thumb', 'index', 'middle', 'ring', 'pinky', 'arm']),
-      lThumb:     findBone('l', ['thumb']),
-      lIndex:     findBone('l', ['index']),
-      lMiddle:    findBone('l', ['middle']),
-      lRing:      findBone('l', ['ring']),
-      lPinky:     findBone('l', ['pinky', 'little']),
-      rThumb:     findBone('r', ['thumb']),
-      rIndex:     findBone('r', ['index']),
-      rMiddle:    findBone('r', ['middle']),
-      rRing:      findBone('r', ['ring']),
-      rPinky:     findBone('r', ['pinky', 'little']),
-      leftThigh:  findBone('l', ['thigh', 'upleg', 'upper_leg']),
-      leftShin:   findBone('l', ['shin', 'leg', 'lower_leg'], ['up']),
-      leftFoot:   findBone('l', ['foot']),
-      rightThigh: findBone('r', ['thigh', 'upleg', 'upper_leg']),
-      rightShin:  findBone('r', ['shin', 'leg', 'lower_leg'], ['up']),
-      rightFoot:  findBone('r', ['foot']),
+      hips:       findBone(null, ['hips', 'pelvis', 'root', 'センター', '下半身']),
+      spine:      findBone(null, ['spine', 'torso', '上半身'], ['1', '2', 'chest']),
+      neck:       findBone(null, ['neck', '首']),
+      head:       findBone(null, ['head', '頭']),
+      lShoulder:  findBone('l', ['shoulder', 'clavicle', '左肩']),
+      rShoulder:  findBone('r', ['shoulder', 'clavicle', '右肩']),
+      lUpperArm:  findBone('l', ['upperarm', 'uparm', 'arm', '左腕'], ['fore', 'lower', 'hand', 'shoulder']),
+      lForearm:   findBone('l', ['forearm', 'lowerarm', 'fore', 'arm', '左ひじ'], ['upper', 'up', 'shoulder', 'hand']),
+      lHand:      findBone('l', ['hand', '左手首'], ['thumb', 'index', 'middle', 'ring', 'pinky', 'arm']),
+      rUpperArm:  findBone('r', ['upperarm', 'uparm', 'arm', '右腕'], ['fore', 'lower', 'hand', 'shoulder']),
+      rForearm:   findBone('r', ['forearm', 'lowerarm', 'fore', 'arm', '右ひじ'], ['upper', 'up', 'shoulder', 'hand']),
+      rHand:      findBone('r', ['hand', '右手首'], ['thumb', 'index', 'middle', 'ring', 'pinky', 'arm']),
+      lThumb:     findBone('l', ['thumb', '左親指']),
+      lIndex:     findBone('l', ['index', '左人指']),
+      lMiddle:    findBone('l', ['middle', '左中指']),
+      lRing:      findBone('l', ['ring', '左薬指']),
+      lPinky:     findBone('l', ['pinky', 'little', '左小指']),
+      rThumb:     findBone('r', ['thumb', '右親指']),
+      rIndex:     findBone('r', ['index', '右人指']),
+      rMiddle:    findBone('r', ['middle', '右中指']),
+      rRing:      findBone('r', ['ring', '右薬指']),
+      rPinky:     findBone('r', ['pinky', 'little', '右小指']),
+      leftThigh:  findBone('l', ['thigh', 'upleg', 'upper_leg', '左足']),
+      leftShin:   findBone('l', ['shin', 'leg', 'lower_leg', '左ひざ'], ['up']),
+      leftFoot:   findBone('l', ['foot', '左足首']),
+      rightThigh: findBone('r', ['thigh', 'upleg', 'upper_leg', '右足']),
+      rightShin:  findBone('r', ['shin', 'leg', 'lower_leg', '右ひざ'], ['up']),
+      rightFoot:  findBone('r', ['foot', '右足首']),
     };
 
     console.log("🦴 HUESOS ENCONTRADOS EN GYM AVATAR:", 

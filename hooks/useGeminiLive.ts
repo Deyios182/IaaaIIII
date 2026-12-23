@@ -58,7 +58,7 @@ export function useGeminiLive(config: GeminiLiveConfig): GeminiLiveReturn {
             const ai = new GoogleGenAI({ apiKey: config.apiKey });
 
             const session = await ai.live.connect({
-                model: config.model || 'gemini-3.1-flash-live-preview',
+                model: config.model || 'gemini-2.5-flash-native-audio-preview-12-2025',
                 callbacks: {
                     onopen: () => {
                         console.log('✅ Gemini Live: Connected');
@@ -148,7 +148,8 @@ export function useGeminiLive(config: GeminiLiveConfig): GeminiLiveReturn {
                         { category: "HARM_CATEGORY_HARASSMENT", threshold: "BLOCK_NONE" },
                         { category: "HARM_CATEGORY_HATE_SPEECH", threshold: "BLOCK_NONE" },
                         { category: "HARM_CATEGORY_SEXUALLY_EXPLICIT", threshold: "BLOCK_NONE" },
-                        { category: "HARM_CATEGORY_DANGEROUS_CONTENT", threshold: "BLOCK_NONE" }
+                        { category: "HARM_CATEGORY_DANGEROUS_CONTENT", threshold: "BLOCK_NONE" },
+                        { category: "HARM_CATEGORY_CIVIC_INTEGRITY", threshold: "BLOCK_NONE" }
                     ],
                     speechConfig: {
                         voiceConfig: { prebuiltVoiceConfig: { voiceName: config.voiceName } }

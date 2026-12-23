@@ -16,6 +16,7 @@ export interface SystemCommand {
     windowAction?: 'minimize' | 'maximize' | 'restore' | 'minimize_all';
     command?: string;
     macro?: string;
+    cameraAdjust?: { yawDeg?: number; pitchDeg?: number; zoomDelta?: number; heightDelta?: number };
 }
 
 // Detectar si el usuario está pidiendo una acción del sistema
@@ -110,19 +111,26 @@ export function detectSystemCommand(text: string): SystemCommand {
         }
     }
 
-    // Abrir aplicaciones
+    // Abrir aplicaciones (ignorando artículos y partes del cuerpo/acciones del avatar como "abre la boca")
+    const NON_APP_TARGETS = new Set([
+        'boca', 'ojos', 'ojo', 'mano', 'manos', 'brazo', 'brazos', 'pierna', 'piernas',
+        'cara', 'rostro', 'lengua', 'labios', 'el', 'la', 'los', 'las', 'un', 'una',
+        'tu', 'tus', 'mi', 'mis', 'su', 'esto', 'eso', 'algo', 'todo', 'nada', 'mas', 'más'
+    ]);
     const appPatterns = [
-        { regex: /abre?\s+(?:el\s+)?(\w+)/i, type: 'openApp' as const },
-        { regex: /abrir\s+(?:la\s+)?(\w+)/i, type: 'openApp' as const },
-        { regex: /lanzar?\s+(\w+)/i, type: 'openApp' as const },
-        { regex: /iniciar?\s+(\w+)/i, type: 'openApp' as const },
-        { regex: /ejecutar?\s+(\w+)/i, type: 'openApp' as const },
+        { regex: /(?:abre|abrir)\s+(?:(?:el|la|los|las|un|una|tu|tus|su|mi)\s+)?(\w+)/i, type: 'openApp' as const },
+        { regex: /(?:lanza|lanzar)\s+(?:(?:el|la|un|una)\s+)?(\w+)/i, type: 'openApp' as const },
+        { regex: /(?:inicia|iniciar)\s+(?:(?:el|la|un|una)\s+)?(\w+)/i, type: 'openApp' as const },
+        { regex: /(?:ejecuta|ejecutar)\s+(?:(?:el|la|un|una)\s+)?(\w+)/i, type: 'openApp' as const },
     ];
 
     for (const pattern of appPatterns) {
         const match = text.match(pattern.regex);
-        if (match) {
-            return { type: 'openApp', target: match[1] };
+        if (match && match[1]) {
+            const candidate = match[1].toLowerCase();
+            if (!NON_APP_TARGETS.has(candidate) && candidate.length >= 2) {
+                return { type: 'openApp', target: match[1] };
+            }
         }
     }
 
@@ -133,7 +141,15 @@ export function detectSystemCommand(text: string): SystemCommand {
         { regex: /^la\s+cara$/i, type: 'controlCamera', target: 'face' }, // Frase exacta simple
 
         // Full Body / Cuerpo Completo
-        { regex: /(?:vista\s+(?:de\s+)?)?cuerpo\s+(?:entero|completo)|aléjate|vista\s+completa|full\s+body/i, type: 'controlCamera', target: 'full' },
+        { regex: /(?:vista\s+(?:de\s+)?)?cuerpo\s+(?:entero|completo)|vista\s+completa|full\s+body/i, type: 'controlCamera', target: 'full' },
+
+        // Ajustes relativos a voluntad (acercar, alejar, subir, bajar, girar un poco)
+        { regex: /(?:ac[eé]rca(?:te|me|r)?(?:\s+la\s+c[aá]mara)?|zoom\s+in|m[aá]s\s+cerca)/i, type: 'controlCamera', target: 'custom', adjust: { zoomDelta: -0.65 } },
+        { regex: /(?:al[eé]ja(?:te|me|r)?(?:\s+la\s+c[aá]mara)?|zoom\s+out|m[aá]s\s+lejos)/i, type: 'controlCamera', target: 'custom', adjust: { zoomDelta: 0.85 } },
+        { regex: /(?:sube\s+(?:un\s+poco\s+)?(?:la\s+)?c[aá]mara|c[aá]mara\s+m[aá]s\s+arriba|un\s+poco\s+m[aá]s\s+arriba)/i, type: 'controlCamera', target: 'custom', adjust: { heightDelta: 0.35, pitchDeg: 8 } },
+        { regex: /(?:baja\s+(?:un\s+poco\s+)?(?:la\s+)?c[aá]mara|c[aá]mara\s+m[aá]s\s+abajo|un\s+poco\s+m[aá]s\s+abajo)/i, type: 'controlCamera', target: 'custom', adjust: { heightDelta: -0.35, pitchDeg: -8 } },
+        { regex: /gira\s+un\s+poco\s+(?:a\s+la\s+|hacia\s+la\s+)?izquierda/i, type: 'controlCamera', target: 'custom', adjust: { yawDeg: -35 } },
+        { regex: /gira\s+un\s+poco\s+(?:a\s+la\s+|hacia\s+la\s+)?derecha/i, type: 'controlCamera', target: 'custom', adjust: { yawDeg: 35 } },
 
         // Selfie
         { regex: /(?:vista\s+(?:de\s+)?)?selfie|ponte\s+(?:en\s+)?selfie|tómate\s+una\s+foto|modo\s+selfie/i, type: 'controlCamera', target: 'selfie' },
@@ -145,13 +161,28 @@ export function detectSystemCommand(text: string): SystemCommand {
         // Back / Espalda / Vista de atrás
         { regex: /(?:(?:vista\s+(?:de\s+)?|mira\s+(?:hacia\s+)?|enfoca\s+(?:la\s+)?)(?:espalda|atr[aá]s|trasero|posterior)|giro\s+completo|date\s+(?:la\s+)?vuelta|volt[eé]ate)/i, type: 'controlCamera', target: 'back' },
 
+        // Perfil izquierdo / derecho / 3/4
+        { regex: /(?:perfil\s+izquierd[oa]|gira\s+(?:a\s+la\s+|hacia\s+la\s+)?izquierda|lado\s+izquierdo)/i, type: 'controlCamera', target: 'profile_left' },
+        { regex: /(?:perfil\s+derech[oa]|gira\s+(?:a\s+la\s+|hacia\s+la\s+)?derecha|lado\s+derecho)/i, type: 'controlCamera', target: 'profile_right' },
+        { regex: /(?:de\s+perfil|vista\s+(?:de\s+)?perfil|ponte\s+de\s+perfil)/i, type: 'controlCamera', target: 'profile_left' },
+        { regex: /(?:tres\s+cuartos|3\/4)\s*(?:izquierd[oa])?/i, type: 'controlCamera', target: 'three_quarter_left' },
+        { regex: /(?:tres\s+cuartos|3\/4)\s*derech[oa]/i, type: 'controlCamera', target: 'three_quarter_right' },
+
+        // Ángulos verticales: arriba / abajo / cenital / pies
+        { regex: /(?:desde\s+arriba|vista\s+a[eé]rea|cenital)/i, type: 'controlCamera', target: 'overhead' },
+        { regex: /(?:[aá]ngulo\s+picado)/i, type: 'controlCamera', target: 'high_angle' },
+        { regex: /(?:desde\s+abajo|contrapicado)/i, type: 'controlCamera', target: 'low_angle' },
+        { regex: /(?:enfoca\s+(?:los\s+)?pies|ver\s+(?:los\s+)?pies|vista\s+(?:de\s+)?pies)/i, type: 'controlCamera', target: 'feet' },
+        { regex: /(?:c[aá]mara\s+din[aá]mica|modo\s+orbital|orbita)/i, type: 'controlCamera', target: 'dynamic' },
+        { regex: /(?:muy\s+de\s+cerca|primer[ií]simo\s+plano|ac[eé]rcate\s+m[aá]s)/i, type: 'controlCamera', target: 'closeup' },
+
         // Default / Reset
         { regex: /vista\s+normal|restablece\s+c[áa]mara|posici[óo]n\s+inicial|reset\s+c[áa]mara/i, type: 'controlCamera', target: 'default' },
     ];
 
     for (const pattern of cameraPatterns) {
         if (pattern.regex.test(text)) {
-            return { type: 'controlCamera', target: pattern.target } as any;
+            return { type: 'controlCamera', target: pattern.target, cameraAdjust: (pattern as any).adjust } as any;
         }
     }
 
@@ -273,18 +304,20 @@ export function detectSystemCommand(text: string): SystemCommand {
     // Si el usuario dice "baila el Wantiti", "pon el Low Cortisol Loop", etc.,
     // extraemos el nombre de la animación para que el sistema la busque directamente.
     const danceWithNameMatch = text.match(
-        /(?:baila|bailar|reproduce|pon|haz)\s+(?:el\s+|la\s+|un\s+)?(?:baile\s+)?(?:de\s+|del\s+)?(.{3,50})$/i
+        /(?:baila|bailar|báilalo|bailalo|báilame|bailame|reproduce|pon|haz)\s+(?:el\s+|la\s+|un\s+)?(?:baile\s+)?(?:de\s+|del\s+)?(.{2,50})$/i
     );
     if (danceWithNameMatch && danceWithNameMatch[1]) {
-        const animName = danceWithNameMatch[1].trim();
+        let animName = danceWithNameMatch[1].trim();
+        // Limpiar signos de puntuación e interrogación iniciales y finales (¿, ?, !, ¡, ., ,, ;, ", ', etc.)
+        animName = animName.replace(/^[¿¡"'\s.,;:-]+|[?!¡¿.,;:_'"\-\s]+$/g, '').trim();
         // Filtrar casos donde lo capturado es generico ("dance", "baile", "paso")
-        const genericWords = ['baile', 'baile', 'paso', 'ritmo', 'danza', 'algo', 'eso', 'esto', 'nuevo'];
+        const genericWords = ['baile', 'paso', 'ritmo', 'danza', 'algo', 'eso', 'esto', 'nuevo'];
         const isGeneric = genericWords.some(w => animName.toLowerCase() === w);
-        if (!isGeneric && animName.length >= 3) {
+        if (!isGeneric && animName.length >= 2) {
             return {
                 type: 'controlBody' as any,
                 target: 'play_gesture',
-                message: animName, // Nombre exacto de la animación — el resolveAction la buscara en el store
+                message: animName, // Nombre limpio de la animación — el resolveAction la buscara en el store
             };
         }
     }
@@ -572,10 +605,30 @@ export async function executeSystemCommand(
                 return { success: false, message: 'Control de ventanas solo disponible en Electron' };
             }
 
+            case 'controlCamera': {
+                window.dispatchEvent(new CustomEvent('nova-camera-preset', {
+                    detail: { preset: command.target || 'default', adjust: command.cameraAdjust }
+                }));
+                return { success: true, message: `Cámara ajustada (${command.target || 'custom'})` };
+            }
+
             case 'switchMode': {
                 const mode = command.target || 'companion';
                 window.dispatchEvent(new CustomEvent('nova-mode-switch', { detail: { mode } }));
                 return { success: true, message: `Modo de personalidad cambiado a: ${mode}` };
+            }
+
+            case 'controlBody' as any: {
+                const actionType = command.target;
+                const param = command.message;
+                const limb = command.key;
+                if (actionType === 'move_limb' && limb && param) {
+                    window.dispatchEvent(new CustomEvent('aiko-movement', { detail: { limb: limb.toUpperCase(), target: param.toUpperCase() } }));
+                } else if (actionType === 'play_gesture' && param) {
+                    const cleanParam = param.replace(/^[¿¡"'\s.,;:-]+|[?!¡¿.,;:_'"\-\s]+$/g, '').trim().toLowerCase();
+                    window.dispatchEvent(new CustomEvent('aiko-action', { detail: { action: cleanParam } }));
+                }
+                return { success: true, message: `Movimiento corporal ejecutado: ${param || actionType}` };
             }
 
             default:

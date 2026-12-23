@@ -9,6 +9,33 @@ import { GoogleGenAI } from '@google/genai';
 import { supabase, isSupabaseConfigured } from './supabaseClient';
 
 // ============ HELPER: Error Logging ============
+
+// Circuit breaker — evita cascada de intentos fallidos cuando Supabase está offline
+let _supabaseOfflineSince: number | null = null;
+const SUPABASE_RETRY_COOLDOWN_MS = 60_000; // 60 segundos de cooldown tras error de red
+
+export const isSupabaseAvailable = (): boolean => {
+    if (!isSupabaseConfigured()) return false;
+    if (_supabaseOfflineSince !== null && Date.now() - _supabaseOfflineSince < SUPABASE_RETRY_COOLDOWN_MS) {
+        return false; // Supabase en cooldown, no reintentar todavía
+    }
+    return true;
+};
+
+const markSupabaseOffline = () => {
+    if (_supabaseOfflineSince === null) {
+        console.warn('🔌 [MemoryService] Supabase marcado como offline. Próximo reintento en 60s.');
+        _supabaseOfflineSince = Date.now();
+    }
+};
+
+export const markSupabaseOnline = () => {
+    if (_supabaseOfflineSince !== null) {
+        console.log('✅ [MemoryService] Supabase volvió online — circuit breaker reseteado.');
+        _supabaseOfflineSince = null;
+    }
+};
+
 const logSupabaseError = (context: string, error: any) => {
     const errorStr = typeof error === 'string' ? error : JSON.stringify(error || {});
     const isNetworkError = error?.message?.includes('Failed to fetch') || 
@@ -20,6 +47,7 @@ const logSupabaseError = (context: string, error: any) => {
                           errorStr.includes('CORS') ||
                           error?.code === 'ERR_FAILED';
     if (isNetworkError) {
+        markSupabaseOffline(); // Activar circuit breaker
         console.warn(`⚠️ [MemoryService] Conexión fallida con Supabase en: ${context} (Offline/Unreachable / HTTP 522 Timeout)`);
     } else {
         console.error(`❌ [MemoryService] Error en ${context}:`, error);
@@ -262,7 +290,7 @@ export const addFact = async (content: string, category: Fact['category']): Prom
 };
 
 export const getFacts = async (): Promise<Fact[]> => {
-    if (!isSupabaseConfigured()) return [];
+    if (!isSupabaseAvailable()) return [];
 
     const userId = await getCurrentUserId();
     const { data, error } = await supabase
@@ -288,7 +316,7 @@ export const getFacts = async (): Promise<Fact[]> => {
  * @returns      Array de strings con los contenidos relevantes
  */
 export const searchFacts = async (query: string, limit: number = 5): Promise<string[]> => {
-    if (!isSupabaseConfigured()) return [];
+    if (!isSupabaseAvailable()) return [];
 
     const userId = await getCurrentUserId();
 
@@ -395,7 +423,7 @@ export const addKnownPerson = async (person: Omit<KnownPerson, 'id' | 'user_id'>
 };
 
 export const getKnownPeople = async (): Promise<KnownPerson[]> => {
-    if (!isSupabaseConfigured()) return [];
+    if (!isSupabaseAvailable()) return [];
 
     const userId = await getCurrentUserId();
     const { data, error } = await supabase
@@ -431,7 +459,7 @@ export const deleteKnownPerson = async (personId: string): Promise<void> => {
 };
 
 export const upsertKnownPerson = async (person: any): Promise<KnownPerson | null> => {
-    if (!isSupabaseConfigured()) return null;
+    if (!isSupabaseAvailable()) return null;
     const userId = await getCurrentUserId();
 
     // Validar UUID para prevenir errores de casteo en PostgreSQL
@@ -480,7 +508,7 @@ export const upsertKnownPerson = async (person: any): Promise<KnownPerson | null
 // ============ MEMORIES ============
 
 export const saveMemory = async (memory: Omit<Memory, 'id' | 'user_id'>): Promise<Memory | null> => {
-    if (!isSupabaseConfigured()) return null;
+    if (!isSupabaseAvailable()) return null;
 
     const userId = await getCurrentUserId();
     const { data, error } = await supabase
@@ -523,18 +551,27 @@ export interface LoadedMemory {
     username?: string;
 }
 
+const isGhostAccountText = (text?: string): boolean => {
+    if (!text) return false;
+    const l = text.toLowerCase();
+    return l.includes('número de cuenta') || l.includes('numero de cuenta') || l.includes('de la cuenta') || l.includes('cuenta bancaria');
+};
+
 export const loadAllMemory = async (): Promise<LoadedMemory> => {
     console.log('☁️ Cargando memoria desde Supabase...');
 
     const userId = await getCurrentUserId();
 
-    const [facts, knownPeople, recentMemories, pendingReminders, profileResult] = await Promise.all([
+    const [rawFacts, knownPeople, rawRecentMemories, pendingReminders, profileResult] = await Promise.all([
         getFacts(),
         getKnownPeople(),
         getRecentMemories(200),
         getPendingReminders(),
         supabase.from('nova_profiles').select('username').eq('id', userId).maybeSingle()
     ]);
+
+    const facts = rawFacts.filter(f => !isGhostAccountText(f.content));
+    const recentMemories = rawRecentMemories.filter(m => !isGhostAccountText(m.user_message) && !isGhostAccountText(m.ai_response));
 
     const likes = facts.filter(f => f.category === 'like').map(f => f.content);
     const dislikes = facts.filter(f => f.category === 'dislike').map(f => f.content);
@@ -547,7 +584,7 @@ export const loadAllMemory = async (): Promise<LoadedMemory> => {
 };
 
 export const getRecentMemories = async (limit: number = 50): Promise<Memory[]> => {
-    if (!isSupabaseConfigured()) return [];
+    if (!isSupabaseAvailable()) return [];
 
     const userId = await getCurrentUserId();
     const { data, error } = await supabase
@@ -589,7 +626,7 @@ export const addReminder = async (message: string, triggerTime: Date): Promise<R
 };
 
 export const getPendingReminders = async (): Promise<Reminder[]> => {
-    if (!isSupabaseConfigured()) return [];
+    if (!isSupabaseAvailable()) return [];
 
     const userId = await getCurrentUserId();
     const { data, error } = await supabase

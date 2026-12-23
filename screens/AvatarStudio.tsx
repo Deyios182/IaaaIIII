@@ -6,6 +6,7 @@
 import React, { useState, useRef, useCallback, useEffect } from 'react';
 import AvatarViewer3D from '../components/AvatarViewer3D';
 import { animationStore, StoredAnimation, LegCalibrationData, DEFAULT_LEG_CALIBRATION, BoneOffsets } from '../utils/animationStore';
+import { AnimationCreatorPanel } from '../components/AnimationCreatorPanel';
 import { modelStore, SavedModelInfo, AvatarProfile, setAvatarProfile, getAvatarProfile, setAvatarNickname, getAvatarNickname, buildAvatarContextBlock } from '../utils/modelStore';
 import { AvatarSettings } from '../types';
 import { BoneMappingResult } from '../utils/mixamoRetargeter';
@@ -16,6 +17,7 @@ import { idleOverrideRegistry, IDLE_SLOT_DEFINITIONS, IdleSlotDefinition, IdleSl
 import { getClothingManager, ClothingItem, ClothingCategory } from '../utils/clothingManager';
 import { stageStore, StagePreset } from '../utils/stageStore';
 import { multiVmdManager, GroupSlotConfig } from '../utils/multiVmdManager';
+import { listTongues, saveTongueFile, deleteTongue, getSelectedTongueId, setSelectedTongueId, TongueEntry } from '../utils/tongueStore';
 
 const CLOTHING_CATEGORIES: { id: string; label: string; icon: string; category?: ClothingCategory }[] = [
   { id: 'all', label: 'Todo', icon: '🌟' },
@@ -23,7 +25,8 @@ const CLOTHING_CATEGORIES: { id: string; label: string; icon: string; category?:
   { id: 'underwear', label: 'Lencería', icon: '🩱', category: 'underwear' },
   { id: 'shoes', label: 'Calzado', icon: '👠', category: 'shoes' },
   { id: 'accessory', label: 'Accesorios', icon: '🎀', category: 'accessory' },
-  { id: 'other', label: 'Otros', icon: '📦', category: 'other' }
+  { id: 'other', label: 'Otros', icon: '📦', category: 'other' },
+  { id: 'body', label: 'Cuerpo Fijo', icon: '🧍', category: 'body' }
 ];
 
 const ANIMATION_CATEGORIES = [
@@ -156,7 +159,7 @@ const HAIR_COLORS = [
   { color: '#1a1a1a', name: 'Negro' },
 ];
 
-type Tab = 'model' | 'stage' | 'clothing' | 'gestures' | 'animations' | 'calibration' | 'physics' | 'learning';
+type Tab = 'model' | 'stage' | 'clothing' | 'gestures' | 'animations' | 'creator' | 'calibration' | 'physics' | 'learning';
 
 const AvatarStudio: React.FC<AvatarStudioProps> = ({ avatar, updateAvatar, allowWebSearch, setAllowWebSearch }) => {
   const [activeAction, setActiveAction] = useState<string | null>(null);
@@ -166,6 +169,13 @@ const AvatarStudio: React.FC<AvatarStudioProps> = ({ avatar, updateAvatar, allow
   const [activeTab, setActiveTab] = useState<Tab>('model');
   const fileInputRef = useRef<HTMLInputElement>(null);
   const modelInputRef = useRef<HTMLInputElement>(null);
+  const tongueInputRef = useRef<HTMLInputElement>(null);
+  const [tongueList, setTongueList] = useState<TongueEntry[]>([]);
+  const [activeTongueId, setActiveTongueId] = useState<string | null>(() => getSelectedTongueId());
+
+  useEffect(() => {
+    listTongues().then(setTongueList).catch(console.error);
+  }, []);
   const audioInputRef = useRef<HTMLInputElement>(null);
   const selectedAnimForAudioRef = useRef<string | null>(null);
   const cameraInputRef = useRef<HTMLInputElement>(null);
@@ -269,9 +279,10 @@ const AvatarStudio: React.FC<AvatarStudioProps> = ({ avatar, updateAvatar, allow
   const [idleOverrides, setIdleOverrides] = useState<Record<string, string>>({});
   const [assigningIdleSlot, setAssigningIdleSlot] = useState<IdleSlotDefinition | null>(null);
 
-  // Estados para Animaciones (Búsqueda y Categorización para solucionar nombres chinos)
+  // Estados para Animaciones (Búsqueda, Ordenamiento y Categorización para solucionar nombres chinos)
   const [animCategoryFilter, setAnimCategoryFilter] = useState<string>('all');
   const [animSearch, setAnimSearch] = useState<string>('');
+  const [animSortOrder, setAnimSortOrder] = useState<'newest' | 'oldest' | 'name_asc' | 'name_desc'>('newest');
 
   // Categorías personalizadas de animaciones (persistidas en localStorage)
   const [customCategories, setCustomCategories] = useState<CustomCategory[]>(() => {
@@ -323,6 +334,8 @@ const AvatarStudio: React.FC<AvatarStudioProps> = ({ avatar, updateAvatar, allow
       // Si estamos en la pestaña de ropa, buscar por el nombre de la malla/material
       if (partName) {
         setClothingSearch(partName);
+        // Asegurar que el filtro no oculte el elemento seleccionado (ej: si estaba en 'outfit' y se seleccionó 'body')
+        setClothingCategoryFilter('all');
       }
       
       // Si estamos en la pestaña de físicas, el buscador necesita el nombre del hueso (o la malla si no hay hueso)
@@ -528,6 +541,54 @@ const AvatarStudio: React.FC<AvatarStudioProps> = ({ avatar, updateAvatar, allow
     } finally {
       if (groupCameraInputRef.current) groupCameraInputRef.current.value = '';
       setAssigningGroupCamera(false);
+    }
+  };
+
+  // Estado para gestión de Coreografías Grupales Guardadas
+  const [newChoreoName, setNewChoreoName] = useState<string>('');
+  const [savedChoreos, setSavedChoreos] = useState(() => multiVmdManager.getSavedChoreographies());
+
+  const handleSaveChoreography = async () => {
+    if (!newChoreoName.trim()) {
+      setUploadStatus('⚠️ Escribe un nombre para la coreografía');
+      setTimeout(() => setUploadStatus(''), 2500);
+      return;
+    }
+    setUploadStatus(`💾 Guardando "${newChoreoName}"...`);
+    try {
+      await multiVmdManager.saveCurrentChoreography(newChoreoName);
+      setSavedChoreos(multiVmdManager.getSavedChoreographies());
+      setNewChoreoName('');
+      setUploadStatus('✅ ¡Coreografía guardada exitosamente!');
+      setTimeout(() => setUploadStatus(''), 2500);
+    } catch (err) {
+      setUploadStatus('❌ Error guardando coreografía');
+      setTimeout(() => setUploadStatus(''), 2500);
+    }
+  };
+
+  const handleLoadChoreography = async (id: string) => {
+    setUploadStatus('⏳ Cargando coreografía guardada...');
+    try {
+      const ok = await multiVmdManager.loadChoreography(id);
+      if (ok) {
+        setUploadStatus('✅ Coreografía cargada');
+      } else {
+        setUploadStatus('⚠️ No se pudo encontrar la coreografía');
+      }
+      setTimeout(() => setUploadStatus(''), 2500);
+    } catch (err) {
+      setUploadStatus('❌ Error cargando coreografía');
+      setTimeout(() => setUploadStatus(''), 2500);
+    }
+  };
+
+  const handleDeleteChoreography = async (id: string, name: string) => {
+    if (window.confirm(`¿Eliminar la coreografía guardada "${name}"?`)) {
+      await multiVmdManager.deleteChoreography(id);
+      setSavedChoreos(multiVmdManager.getSavedChoreographies());
+      setUploadStatus('🗑️ Coreografía eliminada');
+      setTimeout(() => setUploadStatus(''), 2000);
     }
   };
 
@@ -827,14 +888,6 @@ const AvatarStudio: React.FC<AvatarStudioProps> = ({ avatar, updateAvatar, allow
 
     setActiveAction(actionId);
     window.dispatchEvent(new CustomEvent('nova-action', { detail: { action: actionId } }));
-
-    // Si no está en bucle y se pasa una duración fija o calculada, restaurar el botón a estado inactivo al terminar
-    const animDuration = duration || (externalAnim?.duration ? externalAnim.duration * 1000 : 0);
-    if (!isLooping && animDuration && animDuration > 0) {
-      actionTimeoutRef.current = setTimeout(() => {
-        setActiveAction(null);
-      }, animDuration);
-    }
   }, [activeAction]);
 
   const handleAnimationUpload = useCallback(async (files: FileList | null) => {
@@ -865,7 +918,8 @@ const AvatarStudio: React.FC<AvatarStudioProps> = ({ avatar, updateAvatar, allow
         } else if ((insp.hasCameras && !insp.hasMotions) || isCamName) {
           cameraFile = file;
         } else {
-          motionFile = file;
+          if (!motionFile) motionFile = file;
+          else extraAnimFiles.push(file);
         }
       } else if (ext === 'fbx' || ext === 'glb') {
         if (!motionFile) motionFile = file;
@@ -977,7 +1031,7 @@ const AvatarStudio: React.FC<AvatarStudioProps> = ({ avatar, updateAvatar, allow
     const isArchive = ['zip', 'rar', '7z', 'tar'].includes(ext || '') ||
       file.name.toLowerCase().endsWith('.tar.gz') || file.name.toLowerCase().endsWith('.tar.bz2');
     if (ext !== 'glb' && ext !== 'vrm' && ext !== 'pmx' && ext !== 'pmd' && !isArchive) {
-      setUploadStatus(`❌ Usa .glb, .vrm, .pmx, o paquete comprimido (.zip .rar .7z .tar.gz)`);
+      setUploadStatus(`❌ Usa .glb, .vrm, .pmx, o paquete comprimido (.zip .rar .7z .zipmod .tar.gz)`);
       return;
     }
     setUploadStatus(`⏳ Guardando modelo ${file.name}...`);
@@ -1172,6 +1226,7 @@ const AvatarStudio: React.FC<AvatarStudioProps> = ({ avatar, updateAvatar, allow
     { id: 'clothing', label: 'Ropa', icon: 'checkroom' },
     { id: 'gestures', label: 'Gestos', icon: 'waving_hand' },
     { id: 'animations', label: 'Anims', icon: 'animation' },
+    { id: 'creator', label: 'Creador', icon: 'movie_filter' },
     { id: 'physics', label: 'Físicas', icon: 'science' },
     { id: 'calibration', label: 'Calibrar', icon: 'tune' },
     { id: 'learning', label: 'Aprendizaje', icon: 'psychology' },
@@ -1236,10 +1291,86 @@ const AvatarStudio: React.FC<AvatarStudioProps> = ({ avatar, updateAvatar, allow
               className={`border-2 border-dashed rounded-xl p-4 text-center cursor-pointer transition-all ${isDragging ? 'border-violet-400 bg-violet-500/10' : 'border-white/10 hover:border-violet-500/30'
                 }`}>
               <span className="material-symbols-outlined text-2xl text-slate-600 mb-1 block">deployed_code</span>
-              <p className="text-[10px] text-slate-400">Arrastra modelo .glb / .vrm / .pmx / .zip / .rar / .7z</p>
+              <p className="text-[10px] text-slate-400">Arrastra modelo .glb / .vrm / .pmx / .zip / .rar / .7z / .zipmod</p>
               <p className="text-[8px] text-slate-500 mt-0.5">Se guarda automáticamente en tu navegador</p>
-              <input ref={modelInputRef} type="file" accept=".glb,.vrm,.pmx,.pmd,.zip,.rar,.7z,.tar,.tar.gz,.tar.bz2" className="hidden"
+              <input ref={modelInputRef} type="file" accept=".glb,.vrm,.pmx,.pmd,.zip,.rar,.7z,.tar,.tar.gz,.tar.bz2,.zipmod" className="hidden"
                 onChange={(e) => handleModelUpload(e.target.files)} />
+            </div>
+
+            {/* 👅 Sección de Lengua 3D */}
+            <div className="bg-white/[0.02] border border-pink-500/20 rounded-xl p-3 space-y-2">
+              <div className="flex items-center justify-between">
+                <label className="text-[10px] font-bold text-pink-400 uppercase tracking-wider flex items-center gap-1.5">
+                  <span>👅</span> Lengua 3D ({tongueList.length})
+                </label>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    onClick={() => window.dispatchEvent(new CustomEvent('aiko-face', { detail: { expression: 'tongue_out', intensity: 1.0 } }))}
+                    className="px-2 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 text-[9px] font-semibold transition-all cursor-pointer"
+                    title="Probar sacar la lengua ahora"
+                  >
+                    👅 Probar
+                  </button>
+                  <button
+                    onClick={() => tongueInputRef.current?.click()}
+                    className="px-2 py-1 rounded-lg bg-pink-500/20 hover:bg-pink-500/30 text-pink-300 text-[9px] font-semibold transition-all cursor-pointer"
+                  >
+                    + Subir Lengua / Paquete
+                  </button>
+                </div>
+                <input
+                  ref={tongueInputRef}
+                  type="file"
+                  accept=".glb,.gltf,.pmx,.pmd,.zip,.rar,.7z"
+                  className="hidden"
+                  onChange={async (e) => {
+                    const file = e.target.files?.[0];
+                    if (!file) return;
+                    const entry = await saveTongueFile(file);
+                    const updated = await listTongues();
+                    setTongueList(updated);
+                    setActiveTongueId(entry.id);
+                    e.target.value = '';
+                  }}
+                />
+              </div>
+
+              <div className="space-y-1 max-h-32 overflow-y-auto pr-1 custom-scrollbar">
+                <div
+                  onClick={() => { setSelectedTongueId(null); setActiveTongueId(null); }}
+                  className={`flex items-center justify-between px-2.5 py-1.5 rounded-lg text-[10px] cursor-pointer transition-all ${!activeTongueId ? 'bg-pink-500/20 border border-pink-500/40 text-pink-200' : 'bg-white/[0.02] hover:bg-white/[0.05] text-slate-400'}`}
+                >
+                  <span>✨ Lengua Procedural (Por defecto)</span>
+                  {!activeTongueId && <span className="text-[8px] text-pink-400 font-bold">ACTIVA</span>}
+                </div>
+                {tongueList.map(t => {
+                  const isSel = activeTongueId === t.id;
+                  return (
+                    <div
+                      key={t.id}
+                      onClick={() => { setSelectedTongueId(t.id); setActiveTongueId(t.id); }}
+                      className={`flex items-center justify-between px-2.5 py-1.5 rounded-lg text-[10px] cursor-pointer transition-all ${isSel ? 'bg-pink-500/20 border border-pink-500/40 text-pink-200' : 'bg-white/[0.02] hover:bg-white/[0.05] text-slate-300'}`}
+                    >
+                      <span className="truncate pr-2">👅 {t.name}</span>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {isSel && <span className="text-[8px] text-pink-400 font-bold">ACTIVA</span>}
+                        <button
+                          onClick={async (ev) => {
+                            ev.stopPropagation();
+                            await deleteTongue(t.id);
+                            setTongueList(await listTongues());
+                            setActiveTongueId(getSelectedTongueId());
+                          }}
+                          className="text-slate-500 hover:text-rose-400 text-[10px] px-1"
+                          title="Eliminar"
+                        >
+                          ✕
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
             </div>
 
             {/* 💾 Biblioteca de Modelos Guardados en IndexedDB */}
@@ -1790,9 +1921,9 @@ const AvatarStudio: React.FC<AvatarStudioProps> = ({ avatar, updateAvatar, allow
 
                         {/* Lista de Items con Checkbox */}
                         <div className="flex flex-col gap-1.5">
-                          {itemsInCat.map(item => (
+                          {itemsInCat.map((item, itemIdx) => (
                             <div
-                              key={item.name}
+                              key={`${item.name}_${itemIdx}`}
                               onClick={() => handleToggleClothingItem(item.name, !item.visible)}
                               className={`flex items-center justify-between p-2 rounded-lg border cursor-pointer transition-all ${item.visible
                                   ? 'bg-violet-950/20 border-violet-500/30 hover:bg-violet-950/30'
@@ -1821,6 +1952,23 @@ const AvatarStudio: React.FC<AvatarStudioProps> = ({ avatar, updateAvatar, allow
                               </div>
 
                               <div className="flex items-center gap-2 shrink-0 pl-2">
+                                {/* Botón de Físicas (colas, cadenas, lazos) */}
+                                <button
+                                  type="button"
+                                  title="Activar/desactivar físicas dinámicas para esta parte (ideal para colas, cadenas o lazos rígidos)"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    const next = !item.physicsEnabled;
+                                    getClothingManager().setPhysicsEnabled(item.name, next);
+                                  }}
+                                  className={`text-[9px] px-1.5 py-0.5 rounded border transition-colors ${item.physicsEnabled
+                                    ? 'bg-cyan-500/20 text-cyan-300 border-cyan-400/40'
+                                    : 'bg-black/30 text-slate-400 border-white/10 hover:text-cyan-300'
+                                  }`}
+                                >
+                                  🌊 Física
+                                </button>
+
                                 <select 
                                   value={item.category}
                                   onChange={(e) => {
@@ -2448,6 +2596,70 @@ const AvatarStudio: React.FC<AvatarStudioProps> = ({ avatar, updateAvatar, allow
                 </div>
               </div>
 
+              {/* Guardar y Cargar Coreografías Guardadas */}
+              <div className="p-2.5 bg-black/40 border border-violet-500/20 rounded-xl space-y-2">
+                <div className="flex items-center justify-between">
+                  <label className="text-[9px] font-bold text-violet-300 uppercase tracking-wider flex items-center gap-1">
+                    <span>💾</span> Guardar Coreografía Actual
+                  </label>
+                  <span className="text-[8px] text-slate-500">
+                    {savedChoreos.length} guardadas
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    placeholder="Nombre (ej: Gokuraku Trío, K-Pop 4)"
+                    value={newChoreoName}
+                    onChange={(e) => setNewChoreoName(e.target.value)}
+                    onKeyDown={(e) => { if (e.key === 'Enter') handleSaveChoreography(); }}
+                    className="flex-1 bg-black/40 border border-white/10 rounded-lg px-2.5 py-1 text-[10px] text-white placeholder:text-slate-600 outline-none focus:border-violet-500"
+                  />
+                  <button
+                    onClick={handleSaveChoreography}
+                    className="px-2.5 py-1 bg-violet-600 hover:bg-violet-500 text-white rounded-lg text-[9px] font-bold transition-all shrink-0 flex items-center gap-1 shadow-sm"
+                  >
+                    <span>💾</span> Guardar
+                  </button>
+                </div>
+
+                {savedChoreos.length > 0 && (
+                  <div className="space-y-1 pt-1.5 border-t border-white/5 max-h-36 overflow-y-auto pr-0.5">
+                    <span className="text-[8px] text-slate-400 font-bold block mb-1">Cargar Coreografía:</span>
+                    {savedChoreos.map((choreo) => (
+                      <div
+                        key={choreo.id}
+                        className="flex items-center justify-between p-1.5 rounded-lg bg-white/[0.03] hover:bg-white/[0.07] border border-white/5 transition-all text-[9px]"
+                      >
+                        <div className="min-w-0 flex-1 mr-2">
+                          <span className="font-bold text-slate-200 block truncate">{choreo.name}</span>
+                          <span className="text-[7px] text-slate-500 block truncate">
+                            {choreo.dancerCount} bailarines • {choreo.slots.filter(s => s.vmdName).length} VMDs {choreo.audioName ? '• 🎵' : ''} {choreo.cameraName ? '• 🎥' : ''}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            onClick={() => handleLoadChoreography(choreo.id)}
+                            className="px-2 py-0.5 bg-violet-600/30 hover:bg-violet-600/50 border border-violet-500/40 text-violet-200 rounded text-[8px] font-bold transition-all"
+                            title="Cargar esta coreografía completa"
+                          >
+                            Cargar
+                          </button>
+                          <button
+                            onClick={() => handleDeleteChoreography(choreo.id, choreo.name)}
+                            className="text-slate-500 hover:text-red-400 text-xs px-1"
+                            title="Eliminar preset"
+                          >
+                            ✕
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
               {/* Inputs ocultos para carga de grupo */}
               <input ref={groupSlotInputRef} type="file" accept=".vmd" className="hidden" onChange={handleSlotVmdFileChange} />
               <input ref={groupAudioInputRef} type="file" accept=".mp3,.wav,.ogg,.m4a" className="hidden" onChange={handleGroupAudioUpload} />
@@ -2472,9 +2684,24 @@ const AvatarStudio: React.FC<AvatarStudioProps> = ({ avatar, updateAvatar, allow
                   <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">
                     Cargadas ({storedAnims.length})
                   </label>
-                  <span className="text-[9px] text-slate-500">
-                    Organiza y nombra en español
-                  </span>
+                  <div className="flex items-center gap-2">
+                    <span className="text-[9px] text-slate-500 hidden sm:inline">
+                      Organiza y nombra en español
+                    </span>
+                    <button
+                      onClick={async () => {
+                        if (confirm(`¿Eliminar las ${storedAnims.length} animaciones guardadas? Esto liberará la memoria de tu navegador.`)) {
+                          triggerAction(null);
+                          await animationStore.clearAll();
+                        }
+                      }}
+                      className="text-[9px] text-red-400/80 hover:text-red-300 hover:underline cursor-pointer flex items-center gap-0.5"
+                      title="Eliminar todas las animaciones guardadas"
+                    >
+                      <span className="material-symbols-outlined text-[11px]">delete_sweep</span>
+                      Limpiar todas
+                    </button>
+                  </div>
                 </div>
 
                 {/* Filtro por Categorías de Animaciones */}
@@ -2541,23 +2768,38 @@ const AvatarStudio: React.FC<AvatarStudioProps> = ({ avatar, updateAvatar, allow
                   </div>
                 )}
 
-                {/* Buscador de Animaciones */}
-                <div className="relative">
-                  <input
-                    type="text"
-                    value={animSearch}
-                    onChange={(e) => setAnimSearch(e.target.value)}
-                    placeholder="🔍 Buscar por nombre, alias o etiqueta..."
-                    className="w-full bg-black/30 border border-white/10 rounded-lg px-2.5 py-1.5 text-[10px] text-white placeholder:text-slate-500 outline-none focus:border-violet-500"
-                  />
-                  {animSearch && (
-                    <button
-                      onClick={() => setAnimSearch('')}
-                      className="absolute right-2 top-1.5 text-slate-400 hover:text-white text-xs"
+                {/* Buscador y Filtro de Ordenamiento de Animaciones */}
+                <div className="flex items-center gap-1.5">
+                  <div className="relative flex-1">
+                    <input
+                      type="text"
+                      value={animSearch}
+                      onChange={(e) => setAnimSearch(e.target.value)}
+                      placeholder="🔍 Buscar por nombre, alias o etiqueta..."
+                      className="w-full bg-black/30 border border-white/10 rounded-lg pl-2.5 pr-7 py-1.5 text-[10px] text-white placeholder:text-slate-500 outline-none focus:border-violet-500"
+                    />
+                    {animSearch && (
+                      <button
+                        onClick={() => setAnimSearch('')}
+                        className="absolute right-2 top-1.5 text-slate-400 hover:text-white text-xs cursor-pointer"
+                      >
+                        ✕
+                      </button>
+                    )}
+                  </div>
+                  <div className="relative flex items-center">
+                    <select
+                      value={animSortOrder}
+                      onChange={(e) => setAnimSortOrder(e.target.value as any)}
+                      className="bg-black/40 border border-white/10 hover:border-violet-500/40 rounded-lg px-2 py-1.5 text-[9px] text-slate-300 font-medium outline-none cursor-pointer transition-colors"
+                      title="Ordenar animaciones"
                     >
-                      ✕
-                    </button>
-                  )}
+                      <option value="newest" className="bg-slate-900 text-white">🕒 Más recientes</option>
+                      <option value="oldest" className="bg-slate-900 text-white">📅 Más antiguas</option>
+                      <option value="name_asc" className="bg-slate-900 text-white">🔤 Nombre (A-Z)</option>
+                      <option value="name_desc" className="bg-slate-900 text-white">🔤 Nombre (Z-A)</option>
+                    </select>
+                  </div>
                 </div>
 
                 <div className="space-y-2 max-h-[50vh] overflow-y-auto pr-1">
@@ -2571,6 +2813,15 @@ const AvatarStudio: React.FC<AvatarStudioProps> = ({ avatar, updateAvatar, allow
                           (anim.customTag && anim.customTag.toLowerCase().includes(q));
                       }
                       return true;
+                    })
+                    .sort((a, b) => {
+                      if (animSortOrder === 'newest') return (b.addedAt || 0) - (a.addedAt || 0);
+                      if (animSortOrder === 'oldest') return (a.addedAt || 0) - (b.addedAt || 0);
+                      const nameA = (a.displayName || a.name).toLowerCase();
+                      const nameB = (b.displayName || b.name).toLowerCase();
+                      if (animSortOrder === 'name_asc') return nameA.localeCompare(nameB);
+                      if (animSortOrder === 'name_desc') return nameB.localeCompare(nameA);
+                      return 0;
                     })
                     .map(anim => (
                       <div key={anim.name} className="flex flex-col gap-2 p-2.5 rounded-lg bg-white/[0.02] border border-white/5 group hover:border-violet-500/20 transition-all">
@@ -2662,6 +2913,24 @@ const AvatarStudio: React.FC<AvatarStudioProps> = ({ avatar, updateAvatar, allow
                             </button>
                           </div>
                         )}
+
+                        {/* Descripción Semántica para la Consciencia de Nova */}
+                        <div className="flex flex-col gap-0.5">
+                          <label className="text-[8px] font-bold text-violet-400 uppercase flex items-center justify-between">
+                            <span>🧠 Descripción para Nova:</span>
+                            <span className="text-[7px] text-slate-500">¿Qué hace y cuándo bailarlo?</span>
+                          </label>
+                          <input
+                            type="text"
+                            placeholder="Ej: Baile alegre y tierno estilo anime cuando esté contenta..."
+                            defaultValue={anim.description || ''}
+                            onBlur={(e) => {
+                              const val = e.target.value.trim();
+                              animationStore.updateDescription(anim.name, val);
+                            }}
+                            className="w-full bg-black/30 border border-violet-500/20 rounded px-2 py-1 text-[9px] text-violet-200 placeholder:text-slate-600 outline-none focus:border-violet-400"
+                          />
+                        </div>
 
                         <div className="flex flex-col gap-1 w-full">
                           <input
@@ -3122,6 +3391,10 @@ const AvatarStudio: React.FC<AvatarStudioProps> = ({ avatar, updateAvatar, allow
           </>)}
 
           {/* ═══ TAB: FÍSICAS ═══ */}
+          {activeTab === 'creator' && (
+            <AnimationCreatorPanel onSaved={(name) => triggerAction(name)} />
+          )}
+
           {activeTab === 'physics' && (<>
             <div className="bg-white/[0.02] border border-cyan-500/20 rounded-xl p-4 space-y-4 mb-4">
               <div className="flex items-center justify-between border-b border-white/5 pb-2">

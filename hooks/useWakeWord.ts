@@ -180,18 +180,26 @@ export const useWakeWord = (configOrCb: WakeWordConfig | (() => void) = {}): Wak
                 workletNode.port.onmessage = (event) => {
                     if (recognizer && event.data) {
                         try {
+                            const samples: Float32Array = event.data;
+                            let sumSq = 0;
+                            for (let i = 0; i < samples.length; i++) {
+                                sumSq += samples[i] * samples[i];
+                            }
+                            const rms = Math.sqrt(sumSq / Math.max(1, samples.length));
+                            if (rms < 0.008) return; // Gate de silencio/ruido eléctrico (mic apagado)
+
                             // Enrutamiento directo Float32Array: 0 asignación de AudioBuffer, ultra-bajo consumo de memoria
                             if (typeof recognizer.acceptWaveformFloat === 'function') {
-                                recognizer.acceptWaveformFloat(event.data, 16000);
+                                recognizer.acceptWaveformFloat(samples, 16000);
                             } else {
-                                const buffer = audioContext!.createBuffer(1, event.data.length, 16000);
-                                buffer.copyToChannel(event.data, 0);
+                                const buffer = audioContext!.createBuffer(1, samples.length, 16000);
+                                buffer.copyToChannel(samples, 0);
                                 recognizer.acceptWaveform(buffer);
                             }
 
                             // 🆕 Tap lateral biométrico — fire & forget (<0.05ms)
                             // Se ejecuta DESPUÉS de Vosk para no afectar latencia STT
-                            IdentityEngine.feedAudioFrame(event.data);
+                            IdentityEngine.feedAudioFrame(samples);
 
                         } catch {}
                     }

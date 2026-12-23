@@ -299,6 +299,65 @@ export class AnimationManager {
     }
 
     /**
+     * Extrae un "extracto" o sub-clip de una animación existente:
+     * - Rango de tiempo: de startFrame/startTime a endFrame/endTime
+     * - Masking de huesos: solo retiene tracks que afecten al grupo deseado ('upperBody', 'arms', 'head')
+     */
+    extractSubClip(
+        sourceClipName: string,
+        newClipName: string,
+        startTime: number,
+        endTime: number,
+        boneMask?: 'upperBody' | 'rightArm' | 'leftArm' | 'bothArms' | 'headOnly'
+    ): THREE.AnimationClip | null {
+        let sourceClip = this.clips.get(sourceClipName);
+        if (!sourceClip) {
+            const lower = sourceClipName.toLowerCase().replace(/[_\s-]/g, '');
+            for (const [k, clip] of this.clips.entries()) {
+                if (k.toLowerCase().replace(/[_\s-]/g, '') === lower) {
+                    sourceClip = clip;
+                    break;
+                }
+            }
+        }
+        if (!sourceClip) {
+            console.warn(`⚠️ [AnimationManager] extractSubClip: clip origen '${sourceClipName}' no encontrado.`);
+            return null;
+        }
+
+        const subClip = THREE.AnimationUtils.subclip(sourceClip, newClipName, startTime, endTime, 30);
+
+        if (boneMask) {
+            subClip.tracks = subClip.tracks.filter(track => {
+                const lower = track.name.toLowerCase();
+                const rawName = track.name;
+                switch (boneMask) {
+                    case 'rightArm':
+                        return lower.includes('rightarm') || lower.includes('righthand') || lower.includes('rightforearm') ||
+                               rawName.includes('右腕') || rawName.includes('右ひじ') || rawName.includes('右手') || rawName.includes('右肩');
+                    case 'leftArm':
+                        return lower.includes('leftarm') || lower.includes('lefthand') || lower.includes('leftforearm') ||
+                               rawName.includes('左腕') || rawName.includes('左ひじ') || rawName.includes('左手') || rawName.includes('左肩');
+                    case 'bothArms':
+                        return lower.includes('arm') || lower.includes('hand') || lower.includes('forearm') ||
+                               rawName.includes('腕') || rawName.includes('ひじ') || rawName.includes('手') || rawName.includes('肩');
+                    case 'headOnly':
+                        return lower.includes('head') || lower.includes('neck') || rawName.includes('頭') || rawName.includes('首');
+                    case 'upperBody':
+                        return !lower.includes('leg') && !lower.includes('foot') && !lower.includes('toe') && !lower.includes('thigh') &&
+                               !rawName.includes('足') && !rawName.includes('ひざ') && !rawName.includes('つま先');
+                    default:
+                        return true;
+                }
+            });
+        }
+
+        this.registerAnimation(newClipName, subClip);
+        console.log(`✨ [AnimationManager] SubClip extraído exitosamente: "${newClipName}" (${startTime.toFixed(2)}s - ${endTime.toFixed(2)}s, mask=${boneMask || 'all'}) con ${subClip.tracks.length} tracks.`);
+        return subClip;
+    }
+
+    /**
      * Cleanup
      */
     dispose(): void {

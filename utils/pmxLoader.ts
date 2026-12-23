@@ -29,9 +29,9 @@ const _pmxModelCache = new Map<string, PMXModelResult>();
  * Object URLs en memoria para que el loader correspondiente las resuelva automáticamente.
  * Los modelos se cachean en memoria por URL para evitar recargas innecesarias.
  */
-export async function loadPMXModel(urlOrFile: string | File): Promise<PMXModelResult> {
+export async function loadPMXModel(urlOrFile: string | File, preferredModelPath?: string): Promise<PMXModelResult> {
   // Cache hit: devolver resultado previo sin re-descomprimir ni re-parsear
-  const cacheKey = typeof urlOrFile === 'string' ? urlOrFile : urlOrFile.name + '_' + urlOrFile.size;
+  const cacheKey = (typeof urlOrFile === 'string' ? urlOrFile : urlOrFile.name + '_' + urlOrFile.size) + (preferredModelPath ? '::' + preferredModelPath : '');
   const cached = _pmxModelCache.get(cacheKey);
   if (cached) {
     console.log(`⚡ [PMXLoader] Cache HIT para "${cacheKey.split('#').pop()}" — sin re-descomprimir`);
@@ -66,7 +66,9 @@ export async function loadPMXModel(urlOrFile: string | File): Promise<PMXModelRe
     console.log(`📦 [ModelLoader] Descomprimiendo paquete de modelo: ${fileName}`);
 
     // Extrae ZIP / RAR / 7z / tar / gz en un mapa normalizado
-    const { fileMap: blobMap, modelPath, modelType, secondaryModelPath } = await extractArchive(fileBuffer, fileName);
+    const { fileMap: blobMap, modelPath: defaultModelPath, modelType: defaultModelType, secondaryModelPath } = await extractArchive(fileBuffer, fileName);
+    const modelPath = (preferredModelPath && blobMap.has(preferredModelPath)) ? preferredModelPath : defaultModelPath;
+    const modelType = modelPath.toLowerCase().endsWith('.glb') || modelPath.toLowerCase().endsWith('.gltf') ? 'gltf' : defaultModelType;
 
     // Convertir Blob map a URL map para el URLModifier de Three.js
     const fileMap = new Map<string, string>();
@@ -81,6 +83,33 @@ export async function loadPMXModel(urlOrFile: string | File): Promise<PMXModelRe
     // Determinar la subcarpeta donde reside el modelo dentro del archivo
     const modelDir = modelPath.includes('/') ? modelPath.substring(0, modelPath.lastIndexOf('/') + 1) : '';
 
+    // Texturas toon fallback: los modelos MMD referencian archivos toon*.bmp del sistema global
+    // que NO están dentro del ZIP. Generamos colores planos en canvas para evitar ERR_FILE_NOT_FOUND
+    // y el spam de "texSubImage2D: no pixels" en WebGL.
+    const toonFallbackCache = new Map<string, string>();
+    const getToonFallback = (name: string): string => {
+      if (toonFallbackCache.has(name)) return toonFallbackCache.get(name)!;
+      const toonColorMap: Record<string, string> = {
+        '白': '#f0f0f0', '黒': '#202020', '肌': '#f5c5a0', '肌2': '#f5c5a0',
+        '耳': '#f0b898', '金': '#d4a820', '茶': '#7a4a28', '茶2': '#7a4a28',
+        '紫': '#7030a0', '髪': '#3a2010', '服': '#2060c0', '玉': '#80c0e0',
+        's_': '#a0a0a0',
+      };
+      let color = '#909090';
+      const lowerName = name.toLowerCase().replace(/toon/gi, '').replace(/\d+$/, '').replace(/\.[^.]+$/, '');
+      for (const [key, val] of Object.entries(toonColorMap)) {
+        if (lowerName.includes(key) || lowerName.includes(key.toLowerCase())) { color = val; break; }
+      }
+      const canvas = document.createElement('canvas');
+      canvas.width = 1; canvas.height = 1;
+      const ctx = canvas.getContext('2d')!;
+      ctx.fillStyle = color;
+      ctx.fillRect(0, 0, 1, 1);
+      const url = canvas.toDataURL('image/png');
+      toonFallbackCache.set(name, url);
+      return url;
+    };
+
     // Configurar URLModifier para que los loaders obtengan las texturas de la memoria
     manager.setURLModifier((requestedUrl: string) => {
       if (requestedUrl.startsWith('data:')) return requestedUrl;
@@ -89,10 +118,20 @@ export async function loadPMXModel(urlOrFile: string | File): Promise<PMXModelRe
       let cleanReq = requestedUrl;
       if (cleanReq.startsWith('blob:')) {
         try {
-          const parsed = new URL(cleanReq.replace(/^blob:/, ''));
-          cleanReq = parsed.pathname.replace(/^\/+/, '');
+          // Caso 1: blob con hash → el hash contiene el nombre real (blob:http://host/uuid#textura.bmp)
+          const hashIdx = requestedUrl.indexOf('#');
+          if (hashIdx !== -1) {
+            cleanReq = decodeURIComponent(requestedUrl.substring(hashIdx + 1));
+          } else {
+            const parsed = new URL(cleanReq.replace(/^blob:/, ''));
+            const rawPath = parsed.pathname.replace(/^\/+/, '');
+            // Si es un UUID puro, el nombre real vino como último segmento de la URL original
+            cleanReq = /^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(rawPath)
+              ? (requestedUrl.split('/').pop() || rawPath)
+              : rawPath;
+          }
         } catch {
-          cleanReq = cleanReq.replace(/^blob:https?:\/\/[^\/]+\//, '');
+          cleanReq = cleanReq.replace(/^blob:https?:\/\/[^/]+\//, '');
         }
       }
 
@@ -169,13 +208,29 @@ export async function loadPMXModel(urlOrFile: string | File): Promise<PMXModelRe
         }
       }
 
+      // 🆕 Fallback para texturas toon del sistema MMD (toon白.bmp, toon黒.png, toon肌.bmp, etc.)
+      // Estas son globales del sistema MMD y NO están en el ZIP — generamos un color plano
+      const isToonTexture = /^toon/i.test(lowerBase) || /^s_/i.test(lowerBase);
+      if (isToonTexture) {
+        const toonUrl = getToonFallback(baseReq);
+        console.log(`🎨 [ModelLoader] Toon fallback generado para: "${baseReq}"`);
+        return toonUrl;
+      }
+
       console.warn(`[ModelLoader] Textura no encontrada en archivo: ${requestedUrl} (limpia: ${cleanReq})`);
-      return requestedUrl;
+      // Devolver placeholder en lugar de URL inválida para evitar "texSubImage2D: no pixels"
+      return getToonFallback('genérico');
     });
 
     // Ignorar errores de texturas faltantes no críticas para no abortar la carga del modelo
+    // Usar un pixel placeholder (gris semitransparente) para evitar "texSubImage2D: no pixels" en WebGL
+    const _placeholderTexUrl = (() => {
+      const c = document.createElement('canvas'); c.width = 1; c.height = 1;
+      const ctx = c.getContext('2d')!; ctx.fillStyle = 'rgba(128,128,128,0.5)'; ctx.fillRect(0, 0, 1, 1);
+      return c.toDataURL('image/png');
+    })();
     manager.onError = (url) => {
-      console.warn(`⚠️ [ModelLoader] Textura accesoria omitida: ${url}`);
+      console.warn(`⚠️ [ModelLoader] Textura accesoria omitida (placeholder aplicado): ${url.split('/').pop()}`);
     };
 
     const modelBlobUrl = fileMap.get(modelPath) || fileMap.get(modelPath.toLowerCase()) || '';
@@ -238,27 +293,51 @@ export class PmxGrantSolver {
   private mesh: THREE.SkinnedMesh;
   private grants: any[];
   private _q: THREE.Quaternion = new THREE.Quaternion();
+  private pristineQuats: THREE.Quaternion[] = [];
 
   constructor(mesh: THREE.SkinnedMesh, grants: any[] = []) {
     this.mesh = mesh;
     // Ordenar grants por transformationClass (orden de evaluación de PMX)
     this.grants = grants.slice().sort((a, b) => (a.transformationClass || 0) - (b.transformationClass || 0));
+    const bones = this.mesh.skeleton?.bones || [];
+    this.pristineQuats = bones.map(b => b.quaternion.clone());
   }
 
-  update(): void {
+  update(usePristineBase: boolean = false): void {
     const bones = this.mesh.skeleton?.bones;
     if (!bones || this.grants.length === 0) return;
 
+    // En modo Idle (sin restoreBones), restaurar solo los huesos destino de Grants a su base prístina
+    // una vez por frame para evitar acumulación continua (efecto gelatina en hombros/brazos).
+    if (usePristineBase && this.pristineQuats.length === bones.length) {
+      for (let i = 0; i < this.grants.length; i++) {
+        const g = this.grants[i];
+        if (g.affectRotation && bones[g.index] && this.pristineQuats[g.index]) {
+          bones[g.index].quaternion.copy(this.pristineQuats[g.index]);
+        }
+      }
+    }
+
     for (let i = 0; i < this.grants.length; i++) {
       const g = this.grants[i];
-      if (g.affectRotation) {
+      if (g.affectRotation && g.index !== g.parentIndex) {
         const bone = bones[g.index];
         const parent = bones[g.parentIndex];
         if (!bone || !parent) continue;
+        const pq = parent.quaternion;
+        if (!Number.isFinite(pq.x) || !Number.isFinite(pq.y) || !Number.isFinite(pq.z) || !Number.isFinite(pq.w)) continue;
+
+        const rawRatio = typeof g.ratio === 'number' && Number.isFinite(g.ratio) ? g.ratio : 0;
+        if (Math.abs(rawRatio) < 0.0001) continue;
 
         this._q.set(0, 0, 0, 1);
-        this._q.slerp(parent.quaternion, g.ratio);
-        bone.quaternion.multiply(this._q);
+        if (rawRatio < 0) {
+          const invParent = pq.clone().invert();
+          this._q.slerp(invParent, Math.min(1, Math.abs(rawRatio)));
+        } else {
+          this._q.slerp(pq, Math.min(1, rawRatio));
+        }
+        bone.quaternion.multiply(this._q).normalize();
       }
     }
   }
@@ -317,8 +396,8 @@ export class PmxAnimationController {
           // fijar limitation en (1, 0, 0) para que actúe como bisagra perfecta sin torsión lateral
           const l = ik.links[j];
           if (l.rotationMin && l.rotationMax &&
-              Math.abs(l.rotationMin.y) < 0.001 && Math.abs(l.rotationMax.y) < 0.001 &&
-              Math.abs(l.rotationMin.z) < 0.001 && Math.abs(l.rotationMax.z) < 0.001) {
+            Math.abs(l.rotationMin.y) < 0.001 && Math.abs(l.rotationMax.y) < 0.001 &&
+            Math.abs(l.rotationMin.z) < 0.001 && Math.abs(l.rotationMax.z) < 0.001) {
             l.limitation = new THREE.Vector3(1, 0, 0);
           }
         }
@@ -380,6 +459,10 @@ export class PmxAnimationController {
     this.isSaved = true;
   }
 
+  clearBackup(): void {
+    this.isSaved = false;
+  }
+
   /**
    * Resetea el solver y restaura los huesos a la postura inicial prístina de reposo.
    * Evita que los huesos retengan deformaciones o posiciones del baile anterior.
@@ -401,7 +484,7 @@ export class PmxAnimationController {
     }
   }
 
-  update(hasIK: boolean = true): void {
+  update(hasIK: boolean = true, usePristineGrantBase: boolean = false): void {
     const bones = this.mesh.skeleton?.bones;
     if (!bones) return;
 
@@ -436,7 +519,7 @@ export class PmxAnimationController {
     }
 
     // 3. Resolver Grants (D-bones) de forma exacta y estable
-    this.grantSolver.update();
+    this.grantSolver.update(usePristineGrantBase);
 
     // 4. Actualizar matrices del SkinnedMesh
     this.mesh.updateMatrixWorld(true);
@@ -656,8 +739,11 @@ function upgradeMaterialToRealisticPBR(
     baseMap.anisotropy = 16;
     baseMap.minFilter = THREE.LinearMipmapLinearFilter;
     baseMap.magFilter = THREE.LinearFilter;
-    baseMap.generateMipmaps = true;
-    baseMap.needsUpdate = true;
+    const img = (baseMap.image as any);
+    if (img && (img.data || (img.width > 0 && img.complete !== false))) {
+      baseMap.generateMipmaps = true;
+      baseMap.needsUpdate = true;
+    }
     mapSrc = (baseMap.image as any)?.src || baseMap.name;
   }
 
@@ -820,24 +906,24 @@ function createPhotorealisticSSSGradient(): THREE.DataTexture {
 
     let r: number, g: number, b: number;
 
-    if (x < 0.45) {
-      // Sombra ambiental rica y contrastada (evita aspecto lavado/grisáceo)
-      const t = x / 0.45;
-      r = THREE.MathUtils.lerp(75, 140, t);
-      g = THREE.MathUtils.lerp(65, 120, t);
-      b = THREE.MathUtils.lerp(75, 125, t);
-    } else if (x < 0.70) {
-      // Penumbra con SSS cálido y saturado (rubor subcutáneo)
-      const t = (x - 0.45) / 0.25;
-      r = THREE.MathUtils.lerp(140, 230, t);
-      g = THREE.MathUtils.lerp(120, 190, t);
-      b = THREE.MathUtils.lerp(125, 185, t);
+    if (x < 0.40) {
+      // Sombra ambiental rica y con calidez subcutánea (evita aspecto pálido, lavado o cenizo)
+      const t = x / 0.40;
+      r = THREE.MathUtils.lerp(105, 160, t);
+      g = THREE.MathUtils.lerp(80, 135, t);
+      b = THREE.MathUtils.lerp(90, 138, t);
+    } else if (x < 0.68) {
+      // Penumbra con SSS cálido, vivo y sonrosado (rubor subcutáneo natural en mejillas, nariz y cuello)
+      const t = (x - 0.40) / 0.28;
+      r = THREE.MathUtils.lerp(160, 242, t);
+      g = THREE.MathUtils.lerp(135, 195, t);
+      b = THREE.MathUtils.lerp(138, 192, t);
     } else {
-      // Luz directa limpia con brillo total pero manteniendo saturación
-      const t = (x - 0.70) / 0.30;
-      r = THREE.MathUtils.lerp(230, 255, t);
-      g = THREE.MathUtils.lerp(190, 255, t);
-      b = THREE.MathUtils.lerp(185, 255, t);
+      // Luz directa limpia con brillo total pero manteniendo el tono melocotón saludable
+      const t = (x - 0.68) / 0.32;
+      r = THREE.MathUtils.lerp(242, 255, t);
+      g = THREE.MathUtils.lerp(195, 248, t);
+      b = THREE.MathUtils.lerp(192, 245, t);
     }
 
     const idx = i * 4;
@@ -852,6 +938,7 @@ function createPhotorealisticSSSGradient(): THREE.DataTexture {
   texture.minFilter = THREE.LinearFilter;
   texture.magFilter = THREE.LinearFilter;
   texture.generateMipmaps = false;
+  texture.unpackAlignment = 1;
   texture.needsUpdate = true;
   return texture;
 }
@@ -1012,11 +1099,18 @@ function loadMeshWithMMDLoader(
                   m.transparent = true;
                   m.depthWrite = false;
                   m.polygonOffset = true;
+                  m.polygonOffsetFactor = -2.0;
+                  m.polygonOffsetUnits = -2.0;
+                  m.alphaTest = 0.05;
+                } else if (isClothing) {
+                  // Ropa, vestidos, faldas, lencería, medias:
+                  // PolygonOffset para que la tela SIEMPRE se dibuje por delante de la piel sin clippear o parpadear (anti Z-fighting)
+                  m.side = THREE.DoubleSide;
+                  m.polygonOffset = true;
                   m.polygonOffsetFactor = -1.0;
                   m.polygonOffsetUnits = -1.0;
-                  m.alphaTest = 0.05;
                 } else {
-                  // Piel, ropa, accesorios, cabello, ojos: DoubleSide universal para que NUNCA se vean negros
+                  // Piel, cuerpo, accesorios, cabello: DoubleSide sin offset
                   m.side = THREE.DoubleSide;
                   m.polygonOffset = false;
                 }

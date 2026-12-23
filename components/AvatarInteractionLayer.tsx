@@ -1,6 +1,7 @@
 import React, { useRef, useState, useMemo, useEffect, useImperativeHandle, forwardRef } from 'react';
 import { useThree, useFrame } from '@react-three/fiber';
 import * as THREE from 'three';
+import { applySoftButtDeform, updateSoftDeformSprings } from '../utils/softBodyDeform';
 
 export interface InteractionLayerProps {
     bones: {
@@ -54,12 +55,18 @@ export interface InteractionLayerRef {
  * =========================================================================================
  */
 export const SENSORY_PHYSICS_CONFIG = {
-    stretchLimit: 0.08,
-    stretchFactor: 0.14,
-    squashFactor: 0.10,
-    dragMultiplier: 0.65,
-    bounceStiffness: 0.40,
-    bounceDamping: 0.86,
+    // Límites en metros (espacio mundo) para evitar estiramientos exagerados o conos
+    maxWorldShiftBreast: 0.026,
+    maxWorldShiftGluteLateral: 0.038, // Permite separar una nalga hacia afuera con naturalidad
+    maxWorldShiftGluteOther: 0.022,
+    // Compresión suave tipo apretón (en lugar de pellizco/cono)
+    squeezeDepthNormal: 0.08,
+    squeezeDepthFirm: 0.13,
+    bulgeWidthNormal: 0.045,
+    bulgeWidthFirm: 0.075,
+    dragMultiplier: 0.45,
+    bounceStiffness: 0.28,
+    bounceDamping: 0.82,
     volumeRecoverSpeed: 0.22,
 };
 
@@ -188,8 +195,18 @@ export const AvatarInteractionLayer = forwardRef<InteractionLayerRef, Interactio
                 const raw = child.name;
                 if (n.startsWith('wgt-') || n.includes('collision') || n.includes('hole')) return;
 
-                const isL = (/(?:^|[._\-])(?:l|left)(?:$|[._\-\d])/i).test(n) || raw.includes('左');
-                const isR = (/(?:^|[._\-])(?:r|right)(?:$|[._\-\d])/i).test(n) || raw.includes('右');
+                const isL = (/(?:^|[._\-\s])(?:l|left)(?:$|[._\-\s\d])|(?:butt|glute|ass|shiri|breast|boob|bust|oppai|mune|pectoral|尻|胸)l$/i).test(n) || raw.includes('左');
+                const isR = (/(?:^|[._\-\s])(?:r|right)(?:$|[._\-\s\d])|(?:butt|glute|ass|shiri|breast|boob|bust|oppai|mune|pectoral|尻|胸)r$/i).test(n) || raw.includes('右');
+
+                // Excluir huesos de punta / pezón / sub-extremo que provocan efecto "pellizco" o cono puntiagudo
+                const isTipOrNipple =
+                    n.includes('nipple') ||
+                    n.includes('chikubi') ||
+                    n.includes('areola') ||
+                    raw.includes('乳首') ||
+                    raw.includes('先') ||
+                    /(?:[._\-]|^)(?:tip|end|nub|leaf)(?:[._\-\d]|$)/i.test(n);
+                if (isTipOrNipple) return;
 
                 const isSafeAss = (/(?:^|[._\-\s])ass(?:$|[._\-\s\d])/i.test(n) || n === 'ass') &&
                     !n.includes('passive') && !n.includes('assault') && !n.includes('glass') &&
@@ -222,9 +239,14 @@ export const AvatarInteractionLayer = forwardRef<InteractionLayerRef, Interactio
                 if (isRealButt && !isStructuralBone(child, bones)) {
                     if (isL && !isR) cachedGluteBonesL.current.push(child);
                     else if (isR && !isL) cachedGluteBonesR.current.push(child);
-                    else {
-                        cachedGluteBonesL.current.push(child);
-                        cachedGluteBonesR.current.push(child);
+                    else if (bones.hips) {
+                        // Clasificar por posición X local respecto a la cadera; ignorar huesos centrales compartidos
+                        // para que cada nalga se pueda separar de forma independiente
+                        const wPos = new THREE.Vector3();
+                        child.getWorldPosition(wPos);
+                        bones.hips.worldToLocal(wPos);
+                        if (wPos.x < -0.015) cachedGluteBonesL.current.push(child);
+                        else if (wPos.x > 0.015) cachedGluteBonesR.current.push(child);
                     }
                 }
 
@@ -232,16 +254,32 @@ export const AvatarInteractionLayer = forwardRef<InteractionLayerRef, Interactio
                 if (isBreast && !n.includes('chest') && !n.includes('torso') && raw !== '上半身2') {
                     if (isL && !isR) cachedBreastBonesL.current.push(child);
                     else if (isR && !isL) cachedBreastBonesR.current.push(child);
-                    else {
-                        cachedBreastBonesL.current.push(child);
-                        cachedBreastBonesR.current.push(child);
+                    else if (bones.spine || bones.hips) {
+                        const refAnchor = (bones.chest || bones.spine || bones.hips)!;
+                        const wPos = new THREE.Vector3();
+                        child.getWorldPosition(wPos);
+                        refAnchor.worldToLocal(wPos);
+                        if (wPos.x < -0.015) cachedBreastBonesL.current.push(child);
+                        else if (wPos.x > 0.015) cachedBreastBonesR.current.push(child);
                     }
                 }
             }
         });
 
-        // No filtrar solo DEF-: un solo hueso chico se ve como pellizco.
-        // Se mueven todos los huesos de masa detectados.
+        // Filtrar jerarquía: conservar SOLO huesos raíz dentro de cada grupo (pecho/glúteo).
+        // Si se trasladan y escalan padre + hijo a la vez (ej. breast1 + breast2 / def-breast + def-breast.001),
+        // el extremo se multiplica y estira la malla como un cono puntiagudo ("pellizco").
+        const filterRootMassBones = (list: THREE.Bone[]): THREE.Bone[] => {
+            const set = new Set(list);
+            return list.filter(b => {
+                let p = b.parent;
+                while (p) {
+                    if (set.has(p as THREE.Bone)) return false;
+                    p = p.parent;
+                }
+                return true;
+            });
+        };
 
         const isBoneNotWeapon = (b: THREE.Bone | null | undefined): boolean => {
             if (!b) return false;
@@ -264,14 +302,20 @@ export const AvatarInteractionLayer = forwardRef<InteractionLayerRef, Interactio
                 cachedGluteBonesR.current.push(bones.rightButt!);
             }
         }
-        if (isBoneNotWeapon(bones.leftBreast) && !cachedBreastBonesL.current.includes(bones.leftBreast!)) cachedBreastBonesL.current.push(bones.leftBreast!);
-        if (isBoneNotWeapon(bones.rightBreast) && !cachedBreastBonesR.current.includes(bones.rightBreast!)) cachedBreastBonesR.current.push(bones.rightBreast!);
+        if (isBoneNotWeapon(bones.leftBreast) && !isStructuralBone(bones.leftBreast, bones) && !cachedBreastBonesL.current.includes(bones.leftBreast!)) cachedBreastBonesL.current.push(bones.leftBreast!);
+        if (isBoneNotWeapon(bones.rightBreast) && !isStructuralBone(bones.rightBreast, bones) && !cachedBreastBonesR.current.includes(bones.rightBreast!)) cachedBreastBonesR.current.push(bones.rightBreast!);
+
+        cachedGluteBonesL.current = filterRootMassBones(cachedGluteBonesL.current);
+        cachedGluteBonesR.current = filterRootMassBones(cachedGluteBonesR.current);
+        cachedBreastBonesL.current = filterRootMassBones(cachedBreastBonesL.current);
+        cachedBreastBonesR.current = filterRootMassBones(cachedBreastBonesR.current);
     }, [bones]);
 
     const activeDrag = useRef<{
         zone: HitboxZone;
         isDragging: boolean;
         button: number;
+        grabLocalHit?: THREE.Vector3 | null;
     } | null>(null);
 
     useMemo(() => {
@@ -334,6 +378,7 @@ export const AvatarInteractionLayer = forwardRef<InteractionLayerRef, Interactio
         });
 
         if (!activeDrag.current) {
+            updateSoftDeformSprings(delta);
             Object.entries(offsets.current).forEach(([zoneId, offset]) => {
                 offset.lerp(new THREE.Vector3(0, 0, 0), delta * 4.5);
 
@@ -455,37 +500,100 @@ export const AvatarInteractionLayer = forwardRef<InteractionLayerRef, Interactio
                 ? bone.parent
                 : (bones.hips || bones.spine);
 
-            const stretchLimit = SENSORY_PHYSICS_CONFIG.stretchLimit;
-
-            const worldToLocal = refParent ? refParent.matrixWorld.clone().invert() : new THREE.Matrix4();
-            const deltaWorld = new THREE.Vector3(
+            // 1. Calcular desplazamiento en espacio mundo (metros) con curva suave sin normalización brusca
+            const rawDeltaWorld = new THREE.Vector3(
                 offset.x * SENSORY_PHYSICS_CONFIG.dragMultiplier,
                 -offset.y * SENSORY_PHYSICS_CONFIG.dragMultiplier,
                 0
             ).applyQuaternion(camera.quaternion);
-            const deltaPos = deltaWorld.transformDirection(worldToLocal);
 
-            const rawLen = deltaPos.length();
-            if (rawLen > 0.0001) {
-                const normalized = Math.min(rawLen / stretchLimit, 1.0);
-                const elasticCurve = Math.sin(normalized * Math.PI * 0.5);
-                deltaPos.setLength(elasticCurve * stretchLimit);
+            // En espacio corporal (cadera), limitar cada eje de forma anatómica y permitir separar las nalgas lateralmente
+            const bodyQuat = hipsBone ? tempBodyQuat : new THREE.Quaternion();
+            const bodyInv = tempSurfaceQuat.copy(bodyQuat).invert();
+            const bodyLocalDelta = rawDeltaWorld.clone().applyQuaternion(bodyInv);
+
+            if (isGlute) {
+                const isLeftCheek = zone.id === 'leftButt';
+                // Hacia afuera de la línea media (separar nalga): izquierda -> -X, derecha -> +X
+                const outwardSign = isLeftCheek ? -1 : 1;
+                const lateralOutward = bodyLocalDelta.x * outwardSign;
+                const maxLat = lateralOutward >= 0
+                    ? SENSORY_PHYSICS_CONFIG.maxWorldShiftGluteLateral // Separar nalga hacia afuera
+                    : SENSORY_PHYSICS_CONFIG.maxWorldShiftGluteLateral * 0.42; // Juntar sin atravesar la otra nalga
+                bodyLocalDelta.x = Math.tanh(bodyLocalDelta.x / Math.max(0.001, maxLat)) * maxLat;
+                const maxOther = SENSORY_PHYSICS_CONFIG.maxWorldShiftGluteOther;
+                bodyLocalDelta.y = Math.tanh(bodyLocalDelta.y / maxOther) * maxOther;
+                bodyLocalDelta.z = Math.tanh(bodyLocalDelta.z / maxOther) * maxOther;
+                // Al agarrar/apretar una nalga, hundir sutilmente hacia adentro (+Z en frente del cuerpo, ya que atrás es -Z)
+                const squeezeInwardZ = isRightClick ? 0.009 : 0.005;
+                bodyLocalDelta.z += squeezeInwardZ;
+            } else {
+                const maxB = SENSORY_PHYSICS_CONFIG.maxWorldShiftBreast;
+                bodyLocalDelta.x = Math.tanh(bodyLocalDelta.x / maxB) * maxB;
+                bodyLocalDelta.y = Math.tanh(bodyLocalDelta.y / maxB) * maxB;
+                bodyLocalDelta.z = Math.tanh(bodyLocalDelta.z / (maxB * 0.65)) * (maxB * 0.65);
+                // Evitar tirar del pecho hacia adelante como cono; priorizar hundimiento suave de apretón (-Z)
+                if (bodyLocalDelta.z > 0.006) bodyLocalDelta.z = 0.006;
+                bodyLocalDelta.z -= isRightClick ? 0.009 : 0.005;
             }
+
+            const deltaWorld = bodyLocalDelta.clone().applyQuaternion(bodyQuat);
+
+            // 2. Convertir desplazamiento mundo -> espacio local real de refParent (respetando escala PMX 0.22 o GLB 2.5)
+            // IMPORTANTE: NO usar transformDirection() porque normaliza el vector a longitud 1.0 y causa un estiramiento gigante instantáneo.
+            const deltaPos = new THREE.Vector3();
+            if (refParent) {
+                refParent.updateWorldMatrix(true, false);
+                refParent.getWorldPosition(tempSurfaceA);
+                tempSurfaceB.copy(tempSurfaceA).add(deltaWorld);
+                const localZero = refParent.worldToLocal(tempSurfaceA.clone());
+                deltaPos.copy(refParent.worldToLocal(tempSurfaceB)).sub(localZero);
+            } else {
+                deltaPos.copy(deltaWorld);
+            }
+
+            const maxRefWorld = isGlute ? SENSORY_PHYSICS_CONFIG.maxWorldShiftGluteLateral : SENSORY_PHYSICS_CONFIG.maxWorldShiftBreast;
+            const moveIntensity = Math.min(deltaWorld.length() / Math.max(0.001, maxRefWorld), 1.0);
 
             const applyMolding = (targetBone: THREE.Bone) => {
                 if (isStructuralBone(targetBone, bones)) return;
                 if (!targetBone.userData.baseScale) {
                     targetBone.userData.baseScale = targetBone.scale.clone();
                 }
-                const pullFactor = Math.min(deltaPos.length() / (stretchLimit || 1), 1.0);
-                const stretchZ = 1.0 + pullFactor * SENSORY_PHYSICS_CONFIG.stretchFactor;
-                const squashXY = 1.0 - pullFactor * SENSORY_PHYSICS_CONFIG.squashFactor;
+                if (!targetBone.userData.dragStartQuat) {
+                    targetBone.userData.dragStartQuat = targetBone.quaternion.clone();
+                }
+                // Efecto APRETÓN realista (nunca estirar Z en forma de cono/pellizco):
+                // Al agarrar ya hay una ligera compresión de la mano (0.45..1.0), que hunde un poco la profundidad y redondea los lados.
+                const pressFactor = Math.min(1.0, 0.45 + moveIntensity * 0.55);
+                const depthCompress = isRightClick ? SENSORY_PHYSICS_CONFIG.squeezeDepthFirm : SENSORY_PHYSICS_CONFIG.squeezeDepthNormal;
+                const sidePlump = isRightClick ? SENSORY_PHYSICS_CONFIG.bulgeWidthFirm : SENSORY_PHYSICS_CONFIG.bulgeWidthNormal;
+
+                const squeezeZ = 1.0 - pressFactor * depthCompress;
+                const bulgeXY = 1.0 + pressFactor * sidePlump;
 
                 targetBone.scale.set(
-                    targetBone.userData.baseScale.x * squashXY,
-                    targetBone.userData.baseScale.y * squashXY,
-                    targetBone.userData.baseScale.z * stretchZ
+                    targetBone.userData.baseScale.x * bulgeXY,
+                    targetBone.userData.baseScale.y * bulgeXY,
+                    targetBone.userData.baseScale.z * squeezeZ
                 );
+
+                // Inclinación suave y contenida siguiendo la mano (y abriendo la nalga al separar)
+                const maxTilt = isGlute ? 0.14 : 0.10;
+                const kneadEuler = new THREE.Euler(
+                    THREE.MathUtils.clamp(-bodyLocalDelta.y * 2.8, -maxTilt, maxTilt),
+                    THREE.MathUtils.clamp((isGlute ? -bodyLocalDelta.x : bodyLocalDelta.x) * 3.0, -maxTilt, maxTilt),
+                    0
+                );
+                const kneadQuat = targetBone.userData.dragStartQuat.clone().multiply(new THREE.Quaternion().setFromEuler(kneadEuler));
+                targetBone.quaternion.slerp(kneadQuat, 0.35);
+            };
+
+            const getEffectiveHitWorld = (anchorBone: THREE.Bone, fallbackHitbox: THREE.Mesh | null): THREE.Vector3 | null => {
+                if (activeDrag.current?.grabLocalHit) {
+                    return anchorBone.localToWorld(activeDrag.current.grabLocalHit.clone());
+                }
+                return fallbackHitbox ? fallbackHitbox.position : null;
             };
 
             if (isGlute) {
@@ -496,43 +604,45 @@ export const AvatarInteractionLayer = forwardRef<InteractionLayerRef, Interactio
                     usable.forEach(child => {
                         if (!child.userData.dragStartPos) child.userData.dragStartPos = child.position.clone();
                         const localTarget = child.userData.dragStartPos.clone().add(deltaPos);
-                        child.position.lerp(localTarget, 0.85);
+                        child.position.lerp(localTarget, 0.55);
                         applyMolding(child);
                     });
                 } else if (bone && !isStructuralBone(bone, bones)) {
                     if (!bone.userData.dragStartPos) bone.userData.dragStartPos = bone.position.clone();
-                    bone.position.lerp(bone.userData.dragStartPos.clone().add(deltaPos), 0.85);
+                    bone.position.lerp(bone.userData.dragStartPos.clone().add(deltaPos), 0.55);
                     applyMolding(bone);
                 } else {
-                    // Sin hueso de nalga: solo jiggle. Nunca rotar/mover hips (arranca la pierna).
-                    window.dispatchEvent(new CustomEvent('nova-jiggle-trigger', {
-                        detail: { part: zone.id }
-                    }));
+                    // Sin hueso discreto de nalga: deformación suave en vértices permitiendo apretar o separar esa nalga
+                    const hipsBoneRef = bones.hips || bones.spine;
+                    const hitbox = hitboxRefs.current[zone.id];
+                    const hitWorld = hipsBoneRef ? getEffectiveHitWorld(hipsBoneRef, hitbox) : null;
+                    if (hipsBoneRef && hitWorld) {
+                        applySoftButtDeform(hipsBoneRef, hitWorld, deltaWorld, false, true);
+                    }
                 }
             } else if (isBreast) {
                 const targetBones = zone.id === 'leftBreast' ? cachedBreastBonesL.current : cachedBreastBonesR.current;
-                if (targetBones.length > 0) {
-                    targetBones.forEach(child => {
-                        if (isStructuralBone(child, bones)) return;
+                const usable = targetBones.filter(b => !isStructuralBone(b, bones));
+                if (usable.length > 0) {
+                    usable.forEach(child => {
                         if (!child.userData.dragStartPos) child.userData.dragStartPos = child.position.clone();
                         const localTarget = child.userData.dragStartPos.clone().add(deltaPos);
-                        child.position.lerp(localTarget, 0.85);
+                        child.position.lerp(localTarget, 0.55);
                         applyMolding(child);
                     });
                 } else if (bone && !isStructuralBone(bone, bones)) {
                     if (!bone.userData.dragStartPos) bone.userData.dragStartPos = bone.position.clone();
                     const targetPos = bone.userData.dragStartPos.clone().add(deltaPos);
-                    bone.position.lerp(targetPos, 0.85);
+                    bone.position.lerp(targetPos, 0.55);
                     applyMolding(bone);
-                } else if (bone) {
-                    if (!bone.userData.dragStartQuat) bone.userData.dragStartQuat = bone.quaternion.clone();
-                    const tiltEuler = new THREE.Euler(
-                        deltaPos.y * 0.4,
-                        (zone.id === 'leftBreast' ? -1 : 1) * Math.abs(deltaPos.x) * 0.3,
-                        0
-                    );
-                    const targetQuat = bone.userData.dragStartQuat.clone().multiply(new THREE.Quaternion().setFromEuler(tiltEuler));
-                    bone.quaternion.slerp(targetQuat, 0.35);
+                } else {
+                    // Sin hueso discreto de pecho: apretón suave en vértices
+                    const chestAnchor = bones.chest || bones.spine || bones.hips;
+                    const hitbox = hitboxRefs.current[zone.id];
+                    const hitWorld = chestAnchor ? getEffectiveHitWorld(chestAnchor, hitbox) : null;
+                    if (chestAnchor && hitWorld) {
+                        applySoftButtDeform(chestAnchor, hitWorld, deltaWorld, false, true);
+                    }
                 }
             }
         } else {
@@ -583,6 +693,14 @@ export const AvatarInteractionLayer = forwardRef<InteractionLayerRef, Interactio
         e.stopPropagation();
 
         if (currentTool === 'whip' || currentTool === 'bat' || currentTool === 'dildo') {
+            if (isButtZone && !hasDiscreteButt) {
+                const hipsBone = bones.hips || bones.spine;
+                const hitbox = hitboxRefs.current[zone.id];
+                if (hipsBone && hitbox) {
+                    const hitDir = new THREE.Vector3(0, -0.02, 0.14).applyQuaternion(hitbox.quaternion);
+                    applySoftButtDeform(hipsBone, hitbox.position, hitDir, true);
+                }
+            }
             if (onInteract) onInteract(zone.id, 'hit' as any, zone.type, currentTool);
             return;
         }
@@ -613,7 +731,19 @@ export const AvatarInteractionLayer = forwardRef<InteractionLayerRef, Interactio
         const stateControls = controls as any;
         if (stateControls) stateControls.enabled = false;
 
-        activeDrag.current = { zone, isDragging: true, button: e.button };
+        // Guardar punto anatómico local de agarre para deformación precisa por mejilla/pecho
+        let grabLocalHit: THREE.Vector3 | null = null;
+        if (e.point && (zone.id.includes('Butt') || zone.id.includes('Breast'))) {
+            const anchor = zone.id.includes('Butt')
+                ? (bones.hips || bones.spine)
+                : (bones.chest || bones.spine || bones.hips);
+            if (anchor) {
+                anchor.updateWorldMatrix(true, false);
+                grabLocalHit = anchor.worldToLocal((e.point as THREE.Vector3).clone());
+            }
+        }
+
+        activeDrag.current = { zone, isDragging: true, button: e.button, grabLocalHit };
 
         const onWindowMove = (ev: PointerEvent) => {
             if (!activeDrag.current || !activeDrag.current.isDragging) return;
@@ -629,7 +759,7 @@ export const AvatarInteractionLayer = forwardRef<InteractionLayerRef, Interactio
                 off.x += deltaX * sensitivity;
                 off.y += deltaY * sensitivity;
 
-                const limit = curZone.type === 'sensory' ? Math.max(2.5, maxAngle / 20) : (maxAngle / 50);
+                const limit = curZone.type === 'sensory' ? 0.14 : (maxAngle / 50);
                 off.x = Math.max(-limit, Math.min(limit, off.x));
                 off.y = Math.max(-limit, Math.min(limit, off.y));
             }
@@ -752,9 +882,15 @@ export const AvatarInteractionLayer = forwardRef<InteractionLayerRef, Interactio
                 return (
                     <group key={zone.id}>
                         <mesh
-                            ref={(el) => { hitboxRefs.current[zone.id] = el; }}
+                            ref={(el) => { 
+                                hitboxRefs.current[zone.id] = el; 
+                                if (el) {
+                                    el.userData.isHitbox = true;
+                                    el.userData.zoneId = zone.id;
+                                }
+                            }}
                             visible={true}
-                            renderOrder={showDebugZones ? 9999 : 0}
+                            renderOrder={showDebugZones ? 9999 : 100}
                             onPointerDown={(e: any) => handlePointerDown(e, zone)}
                             onContextMenu={(e: any) => e.stopPropagation()}
                         >

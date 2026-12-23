@@ -29,6 +29,25 @@ export interface GroupDanceState {
   isPlaying: boolean;
 }
 
+export interface SavedChoreography {
+  id: string;
+  name: string;
+  createdAt: number;
+  dancerCount: number;
+  slots: Array<{
+    id: string;
+    name: string;
+    role: 'center' | 'left1' | 'right1' | 'left2' | 'right2';
+    defaultOffsetX: number;
+    defaultOffsetZ: number;
+    vmdName?: string;
+    sourceAnimName?: string;
+  }>;
+  audioName?: string;
+  cameraName?: string;
+  cameraSourceAnimName?: string;
+}
+
 export const DEFAULT_GROUP_SLOTS: GroupSlotConfig[] = [
   { id: 'slot_center', name: 'Centro (Líder)', role: 'center', defaultOffsetX: 0, defaultOffsetZ: 0 },
   { id: 'slot_left1', name: 'Izquierda 1', role: 'left1', defaultOffsetX: -1.6, defaultOffsetZ: -0.2 },
@@ -40,6 +59,7 @@ export const DEFAULT_GROUP_SLOTS: GroupSlotConfig[] = [
 const DB_NAME = 'NovaGroupDanceDB';
 const STORE_NAME = 'buffers';
 const LOCAL_STORAGE_KEY = 'nova_group_dance_config';
+const SAVED_CHOREOGRAPHIES_KEY = 'nova_saved_choreographies';
 
 function getDB(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -344,6 +364,158 @@ class MultiVmdManager {
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('nova-multi-dance-stop'));
     }
+  }
+
+  // ════════════════════════════════════════════════════════════════
+  // GESTIÓN DE COREOGRAFÍAS GUARDADAS (PRESETS)
+  // ════════════════════════════════════════════════════════════════
+
+  public getSavedChoreographies(): SavedChoreography[] {
+    try {
+      const raw = localStorage.getItem(SAVED_CHOREOGRAPHIES_KEY);
+      return raw ? JSON.parse(raw) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  public async saveCurrentChoreography(name: string): Promise<SavedChoreography> {
+    const trimmedName = name.trim() || `Coreografía ${new Date().toLocaleDateString()}`;
+    const choreoId = `choreo_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+    
+    // Guardar buffers asociados con prefijo de la coreografía para persistencia total
+    for (const slot of this.slots.slice(0, this.dancerCount)) {
+      if (slot.vmdBuffer && slot.vmdBuffer.byteLength > 0) {
+        await saveDBBuffer(`choreo_${choreoId}_slot_${slot.id}`, slot.vmdBuffer);
+      }
+    }
+    if (this.cameraBuffer && this.cameraBuffer.byteLength > 0) {
+      await saveDBBuffer(`choreo_${choreoId}_camera`, this.cameraBuffer);
+    }
+    const audioData = await getDBBuffer('group_audio');
+    if (audioData) {
+      await saveDBBuffer(`choreo_${choreoId}_audio`, audioData);
+    }
+
+    const newChoreo: SavedChoreography = {
+      id: choreoId,
+      name: trimmedName,
+      createdAt: Date.now(),
+      dancerCount: this.dancerCount,
+      slots: this.slots.slice(0, this.dancerCount).map(s => ({
+        id: s.id,
+        name: s.name,
+        role: s.role,
+        defaultOffsetX: s.defaultOffsetX,
+        defaultOffsetZ: s.defaultOffsetZ,
+        vmdName: s.vmdName,
+        sourceAnimName: s.sourceAnimName
+      })),
+      audioName: this.audioName,
+      cameraName: this.cameraName,
+      cameraSourceAnimName: this.cameraSourceAnimName
+    };
+
+    const currentList = this.getSavedChoreographies();
+    currentList.unshift(newChoreo);
+    localStorage.setItem(SAVED_CHOREOGRAPHIES_KEY, JSON.stringify(currentList));
+    this.notify();
+    return newChoreo;
+  }
+
+  public async loadChoreography(id: string): Promise<boolean> {
+    const list = this.getSavedChoreographies();
+    const choreo = list.find(c => c.id === id);
+    if (!choreo) return false;
+
+    this.dancerCount = choreo.dancerCount || 3;
+    
+    // Restaurar slots
+    for (let i = 0; i < this.slots.length; i++) {
+      const targetSlot = this.slots[i];
+      const savedSlot = choreo.slots.find(s => s.id === targetSlot.id);
+      if (savedSlot) {
+        targetSlot.vmdName = savedSlot.vmdName;
+        targetSlot.sourceAnimName = savedSlot.sourceAnimName;
+        targetSlot.defaultOffsetX = savedSlot.defaultOffsetX;
+        targetSlot.defaultOffsetZ = savedSlot.defaultOffsetZ;
+
+        // Intentar cargar buffer desde DB específica de la coreografía o de la biblioteca
+        let buf: ArrayBuffer | null = await getDBBuffer(`choreo_${choreo.id}_slot_${targetSlot.id}`);
+        if (!buf) {
+          buf = await getDBBuffer(`slot_buf_${targetSlot.id}`);
+        }
+        if (!buf && savedSlot.sourceAnimName) {
+          try {
+            buf = await animationStore.getFileBuffer(savedSlot.sourceAnimName);
+          } catch (_) {}
+        }
+        targetSlot.vmdBuffer = buf || undefined;
+        if (buf && buf.byteLength > 0) {
+          await saveDBBuffer(`slot_buf_${targetSlot.id}`, buf);
+        }
+      } else {
+        targetSlot.vmdName = undefined;
+        targetSlot.vmdBuffer = undefined;
+        targetSlot.vmdUrl = undefined;
+        targetSlot.sourceAnimName = undefined;
+        await deleteDBBuffer(`slot_buf_${targetSlot.id}`);
+      }
+    }
+
+    // Restaurar audio
+    this.audioName = choreo.audioName;
+    let audioData = await getDBBuffer(`choreo_${choreo.id}_audio`);
+    if (!audioData) {
+      audioData = await getDBBuffer('group_audio');
+    }
+    if (audioData) {
+      const blob = audioData instanceof Blob ? audioData : new Blob([audioData], { type: 'audio/mpeg' });
+      if (this.audioUrl && this.audioUrl.startsWith('blob:')) {
+        try { URL.revokeObjectURL(this.audioUrl); } catch (_) {}
+      }
+      this.audioUrl = URL.createObjectURL(blob);
+      await saveDBBuffer('group_audio', audioData);
+    } else {
+      this.audioUrl = undefined;
+      await deleteDBBuffer('group_audio');
+    }
+
+    // Restaurar cámara
+    this.cameraName = choreo.cameraName;
+    this.cameraSourceAnimName = choreo.cameraSourceAnimName;
+    let camBuf = await getDBBuffer(`choreo_${choreo.id}_camera`);
+    if (!camBuf && choreo.cameraSourceAnimName) {
+      try {
+        camBuf = await animationStore.getCameraBuffer(choreo.cameraSourceAnimName);
+      } catch (_) {}
+    }
+    this.cameraBuffer = camBuf || undefined;
+    if (camBuf && camBuf.byteLength > 0) {
+      await saveDBBuffer('group_camera', camBuf);
+    } else {
+      await deleteDBBuffer('group_camera');
+    }
+
+    this.saveMeta();
+    this.notify();
+    return true;
+  }
+
+  public async deleteChoreography(id: string): Promise<void> {
+    const list = this.getSavedChoreographies();
+    const choreo = list.find(c => c.id === id);
+    if (choreo) {
+      // Limpiar buffers almacenados en IndexedDB para este preset
+      for (const slot of choreo.slots) {
+        await deleteDBBuffer(`choreo_${id}_slot_${slot.id}`);
+      }
+      await deleteDBBuffer(`choreo_${id}_audio`);
+      await deleteDBBuffer(`choreo_${id}_camera`);
+    }
+    const filtered = list.filter(c => c.id !== id);
+    localStorage.setItem(SAVED_CHOREOGRAPHIES_KEY, JSON.stringify(filtered));
+    this.notify();
   }
 }
 

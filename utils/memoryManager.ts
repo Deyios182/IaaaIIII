@@ -67,24 +67,41 @@ export function getDefaultMemory(): NovaMemory {
     };
 }
 
+const isGhostAccountMemory = (text?: string): boolean => {
+    if (!text) return false;
+    const l = text.toLowerCase();
+    return l.includes('número de cuenta') || l.includes('numero de cuenta') || l.includes('de la cuenta') || l.includes('cuenta bancaria');
+};
+
 // Cargar memoria desde localStorage (compatible con Electron y browser)
 export function loadMemory(): NovaMemory {
     try {
         const stored = localStorage.getItem(MEMORY_KEY);
         if (stored) {
             const parsed = JSON.parse(stored);
+            const rawFacts: string[] = Array.isArray(parsed?.facts) ? parsed.facts : [];
+            const rawConvs: any[] = Array.isArray(parsed?.conversations) ? parsed.conversations : [];
+            const rawRems: any[] = Array.isArray(parsed?.reminders) ? parsed.reminders : [];
+
+            const cleanFacts = rawFacts.filter(f => !isGhostAccountMemory(f));
+            const cleanConvs = rawConvs.filter(c => !isGhostAccountMemory(c?.userMessage) && !isGhostAccountMemory(c?.aiResponse));
+            const cleanRems = rawRems.filter(r => !isGhostAccountMemory(r?.message));
+
             const memory: NovaMemory = {
                 ...getDefaultMemory(),
                 ...parsed,
-                facts: Array.isArray(parsed?.facts) ? parsed.facts : [],
+                facts: cleanFacts,
                 likes: Array.isArray(parsed?.likes) ? parsed.likes : [],
                 dislikes: Array.isArray(parsed?.dislikes) ? parsed.dislikes : [],
                 interests: Array.isArray(parsed?.interests) ? parsed.interests : [],
-                reminders: Array.isArray(parsed?.reminders) ? parsed.reminders : [],
-                conversations: Array.isArray(parsed?.conversations) ? parsed.conversations : [],
+                reminders: cleanRems,
+                conversations: cleanConvs,
                 activeHours: Array.isArray(parsed?.activeHours) ? parsed.activeHours : [],
                 commonTopics: Array.isArray(parsed?.commonTopics) ? parsed.commonTopics : []
             };
+            if (cleanFacts.length !== rawFacts.length || cleanConvs.length !== rawConvs.length || cleanRems.length !== rawRems.length) {
+                try { localStorage.setItem(MEMORY_KEY, JSON.stringify(memory)); } catch (_) {}
+            }
             console.log('🧠 Memoria cargada:', memory.facts.length, 'hechos,', memory.reminders.length, 'recordatorios');
             return memory;
         }

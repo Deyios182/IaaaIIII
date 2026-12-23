@@ -1,7 +1,9 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { MemoryRetention, ConversationStyle, PersonEntry } from '../types';
 import { cleanupDuplicates } from '../utils/duplicateCleanup';
-import { deleteKnownPerson, upsertKnownPerson } from '../services/MemoryService';
+import { deleteKnownPerson, upsertKnownPerson, getFacts, deleteFact, type Fact } from '../services/MemoryService';
+import { emotionalStateManager, type PersistentEmotionalState } from '../services/EmotionalStateManager';
+import { proactiveAwareness } from '../services/ProactiveAwarenessEngine';
 
 interface MemorySettingsProps {
   retention: MemoryRetention;
@@ -17,6 +19,34 @@ const MemorySettings: React.FC<MemorySettingsProps> = ({ retention, style, known
   const [cleanupReport, setCleanupReport] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editForm, setEditForm] = useState<{ name: string; relationship: string }>({ name: '', relationship: '' });
+
+  // 🧠 ESTADOS DE MEMORIA REAL Y VÍNCULO EMOCIONAL
+  const [factsList, setFactsList] = useState<Fact[]>([]);
+  const [loadingFacts, setLoadingFacts] = useState<boolean>(true);
+  const [emotionalState, setEmotionalState] = useState<PersistentEmotionalState>(() => emotionalStateManager.getState());
+
+  useEffect(() => {
+    let isMounted = true;
+    getFacts().then(data => {
+      if (isMounted) {
+        setFactsList(data || []);
+        setLoadingFacts(false);
+      }
+    }).catch(() => {
+      if (isMounted) setLoadingFacts(false);
+    });
+    return () => { isMounted = false; };
+  }, []);
+
+  const handleDeleteFact = async (id?: string) => {
+    if (!id) return;
+    try {
+      await deleteFact(id);
+      setFactsList(prev => prev.filter(f => f.id !== id));
+    } catch (e) {
+      console.error(e);
+    }
+  };
 
   const handleCleanup = async () => {
     setCleanupReport("Analizando duplicados...");
@@ -281,32 +311,100 @@ const MemorySettings: React.FC<MemorySettingsProps> = ({ retention, style, known
           </div>
 
           <div className="lg:col-span-5 flex flex-col gap-6">
-            <div className="rounded-2xl border border-surface-border bg-surface-dark flex flex-col h-full min-h-[400px]">
-              <div className="p-6 border-b border-surface-border">
-                <h2 className="text-lg font-bold flex items-center gap-2">
-                  <span className="material-symbols-outlined text-primary">bookmarks</span> Recuerdos Destacados
+            {/* 💖 VÍNCULO Y ESTADO EMOCIONAL DE NOVA */}
+            <div className="rounded-2xl border border-pink-500/20 bg-gradient-to-br from-pink-950/20 via-purple-950/10 to-surface-dark p-5 space-y-4">
+              <div className="flex items-center justify-between">
+                <h2 className="text-sm font-bold flex items-center gap-2 text-pink-300">
+                  <span className="material-symbols-outlined text-pink-400">favorite</span> Vínculo y Ánimo de Nova
                 </h2>
+                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-pink-500/20 text-pink-300 border border-pink-500/30">
+                  Sesión #{emotionalState.sessionCount}
+                </span>
               </div>
-              <div className="flex-1 p-4 space-y-3 overflow-y-auto custom-scrollbar">
-                <div className="p-4 rounded-xl bg-surface-dark-lighter border border-surface-border">
-                  <div className="flex justify-between items-start mb-2">
-                    <span className="text-[10px] font-bold text-purple-400 uppercase tracking-widest">Hecho Personal</span>
-                    <span className="text-[10px] text-slate-500">Hace 2 días</span>
-                  </div>
-                  <p className="text-xs leading-relaxed">Usuario mencionó que su cumpleaños es el 12 de Octubre.</p>
+
+              <div>
+                <div className="flex items-center justify-between text-xs mb-1.5">
+                  <span className="text-slate-300 font-medium">Nivel de Afecto</span>
+                  <span className="font-bold text-pink-400">{emotionalState.affectionLevel.toFixed(0)}%</span>
                 </div>
-                <div className="p-4 rounded-xl bg-surface-dark-lighter border border-surface-border">
-                  <div className="flex justify-between items-start mb-2">
-                    <span className="text-[10px] font-bold text-blue-400 uppercase tracking-widest">Profesional</span>
-                    <span className="text-[10px] text-slate-500">Hace 1 semana</span>
-                  </div>
-                  <p className="text-xs leading-relaxed">Trabaja como Diseñador UI Senior enfocado en accesibilidad.</p>
+                <div className="w-full h-2 rounded-full bg-black/40 overflow-hidden border border-white/5">
+                  <div
+                    className="h-full bg-gradient-to-r from-purple-500 to-pink-500 rounded-full transition-all duration-500"
+                    style={{ width: `${Math.min(100, Math.max(5, emotionalState.affectionLevel))}%` }}
+                  />
                 </div>
               </div>
-              <div className="p-4 border-t border-surface-border">
-                <button className="w-full flex items-center justify-center gap-2 py-2 rounded-lg border border-red-500/30 text-red-500 text-xs font-bold hover:bg-red-500/10 transition-colors">
-                  <span className="material-symbols-outlined text-sm">delete_forever</span> Borrar toda la memoria
-                </button>
+
+              <div className="grid grid-cols-2 gap-2 text-[10px]">
+                <div className="p-2 rounded-xl bg-black/30 border border-white/5">
+                  <span className="text-slate-500 block uppercase font-bold text-[8px]">Humor de Hoy</span>
+                  <span className="font-bold text-slate-200 capitalize flex items-center gap-1 mt-0.5">
+                    {emotionalState.currentMood === 'radiant' ? '✨ Radiante' :
+                     emotionalState.currentMood === 'cheerful' ? '😊 Alegre' :
+                     emotionalState.currentMood === 'calm' ? '🧘 Serena' :
+                     emotionalState.currentMood === 'pensive' ? '🌙 Reflexiva' :
+                     emotionalState.currentMood === 'mischievous' ? '😼 Pícara' : '🌸 Cariñosa'}
+                  </span>
+                </div>
+                <div className="p-2 rounded-xl bg-black/30 border border-white/5">
+                  <span className="text-slate-500 block uppercase font-bold text-[8px]">Última Actitud</span>
+                  <span className="font-bold text-emerald-400 capitalize mt-0.5 block">
+                    {emotionalState.lastUserAttitude === 'loving' ? '💖 Cariñosa' :
+                     emotionalState.lastUserAttitude === 'respectful' ? '🤝 Amable' :
+                     emotionalState.lastUserAttitude === 'playful' ? '🎮 Divertida' :
+                     emotionalState.lastUserAttitude === 'rude' ? '⚡ Tensa' : '⚖️ Neutra'}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {/* 🧠 RECUERDOS Y HECHOS APRENDIDOS (DIARIO DE NOVA) */}
+            <div className="rounded-2xl border border-surface-border bg-surface-dark flex flex-col h-full min-h-[400px]">
+              <div className="p-6 border-b border-surface-border flex items-center justify-between">
+                <h2 className="text-lg font-bold flex items-center gap-2">
+                  <span className="material-symbols-outlined text-primary">bookmarks</span> Diario de Recuerdos ({factsList.length})
+                </h2>
+                {loadingFacts && <span className="text-xs text-slate-500 animate-pulse">Cargando...</span>}
+              </div>
+              <div className="flex-1 p-4 space-y-2.5 overflow-y-auto custom-scrollbar max-h-[460px]">
+                {factsList.length === 0 ? (
+                  <div className="text-center py-10 text-slate-500 text-xs">
+                    <span className="material-symbols-outlined text-3xl mb-1 text-slate-600 block">psychology</span>
+                    Nova aún está aprendiendo de ti. Conversa con ella y recordará tus preferencias y anécdotas.
+                  </div>
+                ) : (
+                  factsList.map((fact) => (
+                    <div key={fact.id || fact.content} className="p-3 rounded-xl bg-surface-dark-lighter border border-surface-border hover:border-primary/40 transition-all group flex items-start justify-between gap-2">
+                      <div className="flex-1 min-w-0">
+                        <div className="flex items-center gap-2 mb-1">
+                          <span className={`text-[9px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded ${
+                            fact.category === 'like' ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20' :
+                            fact.category === 'dislike' ? 'bg-rose-500/10 text-rose-400 border border-rose-500/20' :
+                            fact.category === 'interest' ? 'bg-cyan-500/10 text-cyan-400 border border-cyan-500/20' :
+                            'bg-purple-500/10 text-purple-400 border border-purple-500/20'
+                          }`}>
+                            {fact.category === 'like' ? 'Le gusta' :
+                             fact.category === 'dislike' ? 'No le gusta' :
+                             fact.category === 'interest' ? 'Interés' : 'Recuerdo'}
+                          </span>
+                          {fact.learned_at && (
+                            <span className="text-[9px] text-slate-500">
+                              {new Date(fact.learned_at).toLocaleDateString()}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-xs text-slate-200 leading-relaxed break-words">{fact.content}</p>
+                      </div>
+                      <button
+                        onClick={() => handleDeleteFact(fact.id)}
+                        className="opacity-0 group-hover:opacity-100 p-1 text-slate-500 hover:text-red-400 transition-all shrink-0"
+                        title="Olvidar este recuerdo"
+                      >
+                        <span className="material-symbols-outlined text-sm">delete</span>
+                      </button>
+                    </div>
+                  ))
+                )}
               </div>
             </div>
           </div>

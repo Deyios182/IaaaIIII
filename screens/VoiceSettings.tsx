@@ -168,39 +168,17 @@ export interface VoiceOption {
 }
 
 export const ALL_GEMINI_VOICES: VoiceOption[] = [
-  // Femeninas reales (13)
+  // Femeninas (Oficiales de Gemini Live)
   { id: 'Aoede', label: 'Aoede', gender: 'Femenina', style: 'Breezy', desc: 'Fresca, ligera, conversacional y muy natural.' },
-  { id: 'Kore', label: 'Kore', gender: 'Femenina', style: 'Firm', desc: 'Firme, segura, juvenil y enérgica (Default Gemini).' },
+  { id: 'Kore', label: 'Kore', gender: 'Femenina', style: 'Firm', desc: 'Firme, segura, juvenil y enérgica (Default).' },
   { id: 'Zephyr', label: 'Zephyr', gender: 'Femenina', style: 'Bright', desc: 'Brillante, clara, calmada y profesional.' },
   { id: 'Leda', label: 'Leda', gender: 'Femenina', style: 'Youthful', desc: 'Juvenil, dulce, expresiva y cálida.' },
-  { id: 'Autonoe', label: 'Autonoe', gender: 'Femenina', style: 'Bright', desc: 'Entusiasta, vivaz y luminosa.' },
-  { id: 'Callirrhoe', label: 'Callirrhoe', gender: 'Femenina', style: 'Easy-going', desc: 'Despreocupada, relajada y amigable.' },
-  { id: 'Despina', label: 'Despina', gender: 'Femenina', style: 'Smooth', desc: 'Tersa, suave, aterciopelada y envolvente.' },
-  { id: 'Erinome', label: 'Erinome', gender: 'Femenina', style: 'Clear', desc: 'Clara, nítida, precisa y elocuente.' },
-  { id: 'Laomedeia', label: 'Laomedeia', gender: 'Femenina', style: 'Upbeat', desc: 'Optimista, alegre, chispeante y vivaz.' },
-  { id: 'Vindemiatrix', label: 'Vindemiatrix', gender: 'Femenina', style: 'Gentle', desc: 'Gentil, dulce, delicada y reconfortante.' },
-  { id: 'Sulafat', label: 'Sulafat', gender: 'Femenina', style: 'Warm', desc: 'Cálida, afectuosa, reconfortante y acogedora.' },
-  { id: 'Achernar', label: 'Achernar', gender: 'Femenina', style: 'Soft', desc: 'Suave, sutil, sosegada y de tono dulce.' },
-  { id: 'Gacrux', label: 'Gacrux', gender: 'Femenina', style: 'Mature', desc: 'Madura, serena, pausada y reflexiva.' },
 
-  // Masculinas reales (17)
+  // Masculinas (Oficiales de Gemini Live)
   { id: 'Puck', label: 'Puck', gender: 'Masculina', style: 'Upbeat', desc: 'Informal, amigable, alegre, juvenil y cercana.' },
   { id: 'Charon', label: 'Charon', gender: 'Masculina', style: 'Informative', desc: 'Profunda, autoritaria, madura e informativa.' },
   { id: 'Fenrir', label: 'Fenrir', gender: 'Masculina', style: 'Excitable', desc: 'Intensa, apasionada, misteriosa y enérgica.' },
-  { id: 'Orus', label: 'Orus', gender: 'Masculina', style: 'Firm', desc: 'Firme, decidida, asertiva y contundente.' },
-  { id: 'Achird', label: 'Achird', gender: 'Masculina', style: 'Friendly', desc: 'Cálida, cotidiana, accesible y amigable.' },
-  { id: 'Algenib', label: 'Algenib', gender: 'Masculina', style: 'Gravelly', desc: 'Ronca, rasposa, varonil y con textura.' },
-  { id: 'Alnilam', label: 'Alnilam', gender: 'Masculina', style: 'Firm', desc: 'Firme, disciplinada, solemne y estructurada.' },
-  { id: 'Enceladus', label: 'Enceladus', gender: 'Masculina', style: 'Breathy', desc: 'Respirada, susurrante, misteriosa y baja.' },
-  { id: 'Iapetus', label: 'Iapetus', gender: 'Masculina', style: 'Clear', desc: 'Formal, clara, neutra y articulada.' },
-  { id: 'Rasalgethi', label: 'Rasalgethi', gender: 'Masculina', style: 'Informative', desc: 'Didáctica, analítica, técnica y explicativa.' },
-  { id: 'Sadaltager', label: 'Sadaltager', gender: 'Masculina', style: 'Knowledgeable', desc: 'Erudita, reflexiva, culta y experimentada.' },
-  { id: 'Umbriel', label: 'Umbriel', gender: 'Masculina', style: 'Easy-going', desc: 'Relajada, casual, "chill" y tranquila.' },
-  { id: 'Zubenelgenubi', label: 'Zubenelgenubi', gender: 'Masculina', style: 'Casual', desc: 'Espontánea, desenfadada, moderna y casual.' },
-  { id: 'Pulcherrima', label: 'Pulcherrima', gender: 'Masculina', style: 'Forward', desc: 'Directa, frontal, firme y con carácter.' },
-  { id: 'Algieba', label: 'Algieba', gender: 'Masculina', style: 'Smooth', desc: 'Sedosa, fluida, grave y envolvente.' },
-  { id: 'Schedar', label: 'Schedar', gender: 'Masculina', style: 'Even', desc: 'Equilibrada, neutral, sobria y pausada.' },
-  { id: 'Sadachbia', label: 'Sadachbia', gender: 'Masculina', style: 'Lively', desc: 'Varonil, ágil, dinámica y despierta.' }
+  { id: 'Orus', label: 'Orus', gender: 'Masculina', style: 'Firm', desc: 'Firme, decidida, asertiva y contundente.' }
 ];
 
 interface VoiceSettingsProps {
@@ -208,12 +186,14 @@ interface VoiceSettingsProps {
   updateAvatar: (settings: Partial<AvatarSettings>) => void;
   selectedBrain: 'gemini-live' | 'grok' | 'gpt4o' | 'claude' | 'local';
   setSelectedBrain: (brain: 'gemini-live' | 'grok' | 'gpt4o' | 'claude' | 'local') => void;
+  liveModelName: string;
+  setLiveModelName: (model: string) => void;
   localApiUrl: string;
   localModelName: string;
   updateLocalLLM: (url: string, model: string) => void;
 }
 
-const VoiceSettings: React.FC<VoiceSettingsProps> = ({ avatar, updateAvatar, selectedBrain, setSelectedBrain, localApiUrl, localModelName, updateLocalLLM }) => {
+const VoiceSettings: React.FC<VoiceSettingsProps> = ({ avatar, updateAvatar, selectedBrain, setSelectedBrain, liveModelName, setLiveModelName, localApiUrl, localModelName, updateLocalLLM }) => {
   const [isPlaying, setIsPlaying] = useState(false);
   const [playingVoiceId, setPlayingVoiceId] = useState<string | null>(null);
   const [activeCategoryTab, setActiveCategoryTab] = useState<number | 'all'>('all');
@@ -320,17 +300,22 @@ const VoiceSettings: React.FC<VoiceSettingsProps> = ({ avatar, updateAvatar, sel
                 <button
                   key={mode.id}
                   onClick={() => {
-                    const isIntimate = mode.id === 'intimate';
+                    const isIntimate = mode.id === 'intimate' || (mode.id as string) === 'sexting';
                     updateAvatar({
                       functionalMode: mode.id,
                       personalityMode: isIntimate ? 'nympho' : (mode.id === 'gamer' ? 'gamer' : mode.id === 'developer' ? 'hacker' : mode.id === 'therapist' ? 'zen' : mode.id === 'latenight' ? 'latenight' : 'companion'),
                       isBoldMode: isIntimate,
-                      ...(isIntimate ? { personalityTraits: ['nymphomaniac', 'provocative', 'dominant'] } : {})
+                      ...(isIntimate
+                        ? { personalityTraits: ['nymphomaniac', 'provocative', 'dominant'] }
+                        : {
+                            ...(avatar.regionalSlang === 'colombian' ? { regionalSlang: 'neutral' } : {}),
+                            ...(avatar.personalityTraits?.includes('nymphomaniac') ? { personalityTraits: ['cheerful', 'sweet'] } : {})
+                          })
                     });
                   }}
                   className={`p-4 rounded-2xl border text-left transition-all relative overflow-hidden flex flex-col justify-between gap-3 cursor-pointer ${isSelected
-                      ? `bg-gradient-to-br ${mode.color} border-white/40 shadow-[0_0_25px_rgba(255,255,255,0.15)] scale-[1.02]`
-                      : 'bg-white/5 border-white/10 hover:bg-white/10 text-slate-300'
+                    ? `bg-gradient-to-br ${mode.color} border-white/40 shadow-[0_0_25px_rgba(255,255,255,0.15)] scale-[1.02]`
+                    : 'bg-white/5 border-white/10 hover:bg-white/10 text-slate-300'
                     }`}
                 >
                   <div className="flex items-start justify-between">
@@ -373,8 +358,8 @@ const VoiceSettings: React.FC<VoiceSettingsProps> = ({ avatar, updateAvatar, sel
             <button
               onClick={() => setActiveCategoryTab('all')}
               className={`px-3 py-1.5 rounded-xl text-xs font-black transition-all cursor-pointer ${activeCategoryTab === 'all'
-                  ? 'bg-purple-600 text-white shadow-md'
-                  : 'bg-white/5 border border-white/10 text-slate-400 hover:text-white'
+                ? 'bg-purple-600 text-white shadow-md'
+                : 'bg-white/5 border border-white/10 text-slate-400 hover:text-white'
                 }`}
             >
               Todos ({CATEGORIZED_TRAITS.reduce((acc, c) => acc + c.traits.length, 0)})
@@ -384,8 +369,8 @@ const VoiceSettings: React.FC<VoiceSettingsProps> = ({ avatar, updateAvatar, sel
                 key={cat.title}
                 onClick={() => setActiveCategoryTab(idx)}
                 className={`px-3 py-1.5 rounded-xl text-xs font-black transition-all flex items-center gap-1.5 cursor-pointer ${activeCategoryTab === idx
-                    ? 'bg-purple-600 text-white shadow-md'
-                    : 'bg-white/5 border border-white/10 text-slate-400 hover:text-white'
+                  ? 'bg-purple-600 text-white shadow-md'
+                  : 'bg-white/5 border border-white/10 text-slate-400 hover:text-white'
                   }`}
               >
                 <span>{cat.icon}</span>
@@ -414,8 +399,8 @@ const VoiceSettings: React.FC<VoiceSettingsProps> = ({ avatar, updateAvatar, sel
                           key={trait.id}
                           onClick={() => toggleTrait(trait.id)}
                           className={`p-3.5 rounded-xl border text-left transition-all flex flex-col justify-between gap-2.5 cursor-pointer ${isSelected
-                              ? 'border-purple-400 bg-purple-600/30 text-white shadow-[0_0_20px_rgba(168,85,247,0.35)] ring-1 ring-purple-400/60 scale-[1.02]'
-                              : 'border-white/10 bg-white/5 text-slate-300 hover:bg-white/10 hover:border-white/20'
+                            ? 'border-purple-400 bg-purple-600/30 text-white shadow-[0_0_20px_rgba(168,85,247,0.35)] ring-1 ring-purple-400/60 scale-[1.02]'
+                            : 'border-white/10 bg-white/5 text-slate-300 hover:bg-white/10 hover:border-white/20'
                             }`}
                         >
                           <div className="flex items-start justify-between">
@@ -461,8 +446,8 @@ const VoiceSettings: React.FC<VoiceSettingsProps> = ({ avatar, updateAvatar, sel
                   key={slang.id}
                   onClick={() => updateAvatar({ regionalSlang: slang.id })}
                   className={`p-3.5 rounded-xl border text-left transition-all flex flex-col justify-between gap-2 cursor-pointer ${isSelected
-                      ? 'border-emerald-400 bg-emerald-600/20 text-white shadow-[0_0_20px_rgba(16,185,129,0.25)] ring-1 ring-emerald-400/50'
-                      : 'border-white/10 bg-white/5 text-slate-300 hover:bg-white/10'
+                    ? 'border-emerald-400 bg-emerald-600/20 text-white shadow-[0_0_20px_rgba(16,185,129,0.25)] ring-1 ring-emerald-400/50'
+                    : 'border-white/10 bg-white/5 text-slate-300 hover:bg-white/10'
                     }`}
                 >
                   <div className="flex items-center gap-2">
@@ -527,8 +512,8 @@ const VoiceSettings: React.FC<VoiceSettingsProps> = ({ avatar, updateAvatar, sel
                   key={c.id}
                   onClick={() => updateAvatar({ themeColor: c.id })}
                   className={`flex items-center gap-2 px-3 py-2 rounded-xl border transition-all cursor-pointer ${isSelected
-                      ? 'border-white bg-white/20 shadow-lg scale-105 ring-2 ring-white/40'
-                      : 'border-white/10 bg-white/5 hover:bg-white/10 text-slate-300'
+                    ? 'border-white bg-white/20 shadow-lg scale-105 ring-2 ring-white/40'
+                    : 'border-white/10 bg-white/5 hover:bg-white/10 text-slate-300'
                     }`}
                 >
                   <div className={`w-3.5 h-3.5 rounded-full ${c.class} shadow-[0_0_8px_currentColor]`} />
@@ -572,33 +557,30 @@ const VoiceSettings: React.FC<VoiceSettingsProps> = ({ avatar, updateAvatar, sel
               <button
                 type="button"
                 onClick={() => setVoiceGenderFilter('all')}
-                className={`px-3 py-1.5 rounded-lg text-xs font-black transition-all cursor-pointer ${
-                  voiceGenderFilter === 'all'
-                    ? 'bg-purple-600 text-white shadow'
-                    : 'text-slate-400 hover:text-white'
-                }`}
+                className={`px-3 py-1.5 rounded-lg text-xs font-black transition-all cursor-pointer ${voiceGenderFilter === 'all'
+                  ? 'bg-purple-600 text-white shadow'
+                  : 'text-slate-400 hover:text-white'
+                  }`}
               >
                 Todas ({ALL_GEMINI_VOICES.length})
               </button>
               <button
                 type="button"
                 onClick={() => setVoiceGenderFilter('Femenina')}
-                className={`px-3 py-1.5 rounded-lg text-xs font-black transition-all cursor-pointer flex items-center gap-1 ${
-                  voiceGenderFilter === 'Femenina'
-                    ? 'bg-pink-600 text-white shadow'
-                    : 'text-slate-400 hover:text-white'
-                }`}
+                className={`px-3 py-1.5 rounded-lg text-xs font-black transition-all cursor-pointer flex items-center gap-1 ${voiceGenderFilter === 'Femenina'
+                  ? 'bg-pink-600 text-white shadow'
+                  : 'text-slate-400 hover:text-white'
+                  }`}
               >
                 <span>♀</span> Femeninas ({ALL_GEMINI_VOICES.filter(v => v.gender === 'Femenina').length})
               </button>
               <button
                 type="button"
                 onClick={() => setVoiceGenderFilter('Masculina')}
-                className={`px-3 py-1.5 rounded-lg text-xs font-black transition-all cursor-pointer flex items-center gap-1 ${
-                  voiceGenderFilter === 'Masculina'
-                    ? 'bg-blue-600 text-white shadow'
-                    : 'text-slate-400 hover:text-white'
-                }`}
+                className={`px-3 py-1.5 rounded-lg text-xs font-black transition-all cursor-pointer flex items-center gap-1 ${voiceGenderFilter === 'Masculina'
+                  ? 'bg-blue-600 text-white shadow'
+                  : 'text-slate-400 hover:text-white'
+                  }`}
               >
                 <span>♂</span> Masculinas ({ALL_GEMINI_VOICES.filter(v => v.gender === 'Masculina').length})
               </button>
@@ -630,9 +612,9 @@ const VoiceSettings: React.FC<VoiceSettingsProps> = ({ avatar, updateAvatar, sel
               .filter(v => {
                 const matchesGender = voiceGenderFilter === 'all' || v.gender === voiceGenderFilter;
                 const query = voiceSearchQuery.toLowerCase().trim();
-                const matchesQuery = !query || 
-                  v.label.toLowerCase().includes(query) || 
-                  v.desc.toLowerCase().includes(query) || 
+                const matchesQuery = !query ||
+                  v.label.toLowerCase().includes(query) ||
+                  v.desc.toLowerCase().includes(query) ||
                   v.style.toLowerCase().includes(query);
                 return matchesGender && matchesQuery;
               })
@@ -644,11 +626,10 @@ const VoiceSettings: React.FC<VoiceSettingsProps> = ({ avatar, updateAvatar, sel
                   <div
                     key={v.id}
                     onClick={() => updateAvatar({ voiceName: v.id })}
-                    className={`p-3.5 rounded-xl border text-left transition-all cursor-pointer flex flex-col justify-between gap-2.5 group relative ${
-                      isSelected
-                        ? 'border-purple-400 bg-purple-600/25 text-white shadow-[0_0_15px_rgba(168,85,247,0.3)] ring-1 ring-purple-400/60'
-                        : 'border-white/10 bg-white/5 text-slate-300 hover:bg-white/10 hover:border-white/20'
-                    }`}
+                    className={`p-3.5 rounded-xl border text-left transition-all cursor-pointer flex flex-col justify-between gap-2.5 group relative ${isSelected
+                      ? 'border-purple-400 bg-purple-600/25 text-white shadow-[0_0_15px_rgba(168,85,247,0.3)] ring-1 ring-purple-400/60'
+                      : 'border-white/10 bg-white/5 text-slate-300 hover:bg-white/10 hover:border-white/20'
+                      }`}
                   >
                     <div className="flex items-start justify-between gap-1">
                       <div className="flex items-center gap-1.5">
@@ -662,11 +643,10 @@ const VoiceSettings: React.FC<VoiceSettingsProps> = ({ avatar, updateAvatar, sel
                           {v.style}
                         </span>
                         <span
-                          className={`text-[8px] px-1.5 py-0.5 rounded font-black uppercase ${
-                            v.gender === 'Femenina'
-                              ? 'bg-pink-500/20 text-pink-300'
-                              : 'bg-blue-500/20 text-blue-300'
-                          }`}
+                          className={`text-[8px] px-1.5 py-0.5 rounded font-black uppercase ${v.gender === 'Femenina'
+                            ? 'bg-pink-500/20 text-pink-300'
+                            : 'bg-blue-500/20 text-blue-300'
+                            }`}
                         >
                           {v.gender === 'Femenina' ? '♀' : '♂'}
                         </span>
@@ -690,11 +670,10 @@ const VoiceSettings: React.FC<VoiceSettingsProps> = ({ avatar, updateAvatar, sel
                           testAudio(v.id);
                         }}
                         disabled={isPlaying && !isCurrentlyPlaying}
-                        className={`px-2 py-1 rounded-lg text-[10px] font-bold transition-all flex items-center gap-1 ${
-                          isCurrentlyPlaying
-                            ? 'bg-purple-500 text-white animate-pulse'
-                            : 'bg-white/10 hover:bg-purple-600 hover:text-white text-slate-300'
-                        }`}
+                        className={`px-2 py-1 rounded-lg text-[10px] font-bold transition-all flex items-center gap-1 ${isCurrentlyPlaying
+                          ? 'bg-purple-500 text-white animate-pulse'
+                          : 'bg-white/10 hover:bg-purple-600 hover:text-white text-slate-300'
+                          }`}
                         title={`Probar audio con la voz ${v.label}`}
                       >
                         <span className="material-symbols-outlined text-xs">
@@ -762,8 +741,8 @@ const VoiceSettings: React.FC<VoiceSettingsProps> = ({ avatar, updateAvatar, sel
                 key={model.id}
                 onClick={() => setSelectedBrain(model.id as any)}
                 className={`p-3.5 rounded-xl border text-left transition-all cursor-pointer ${selectedBrain === model.id
-                    ? 'border-purple-400 bg-purple-600/30 text-white shadow-lg ring-1 ring-purple-400'
-                    : 'border-white/10 bg-white/5 text-slate-300 hover:bg-white/10'
+                  ? 'border-purple-400 bg-purple-600/30 text-white shadow-lg ring-1 ring-purple-400'
+                  : 'border-white/10 bg-white/5 text-slate-300 hover:bg-white/10'
                   }`}
               >
                 <div className="flex items-center justify-between mb-1.5">
@@ -778,6 +757,92 @@ const VoiceSettings: React.FC<VoiceSettingsProps> = ({ avatar, updateAvatar, sel
             ))}
           </div>
 
+          {/* Sub-selector de Modelo Live (solo visible si selectedBrain === 'gemini-live') */}
+          {selectedBrain === 'gemini-live' && (
+            <div className="mt-4 p-4 rounded-xl border border-blue-500/30 bg-blue-950/20 space-y-3">
+              <div className="flex items-center gap-2">
+                <span className="material-symbols-outlined text-blue-400 text-lg">stream</span>
+                <div>
+                  <h3 className="text-sm font-bold text-blue-300">Modelo Gemini Live</h3>
+                  <p className="text-[10px] text-slate-400 mt-0.5">Cada modelo ofrece distinto balance de velocidad, calidad y capacidad de razonamiento.</p>
+                </div>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                {[
+                  {
+                    id: 'gemini-4-live',
+                    label: 'Gemini 4 Live',
+                    badge: 'NUEVO / ULTRA-RÁPIDO',
+                    icon: '🚀',
+                    desc: 'Arquitectura Gemini 4 Live (dic. 2026): menor latencia al primer audio, streaming multimodal continuo y 131K contexto.',
+                    color: 'border-violet-400/70 bg-violet-900/25 ring-violet-400/50'
+                  },
+                  {
+                    id: 'gemini-3.8-live',
+                    label: 'Gemini 3.8 Live',
+                    badge: 'RECOMENDADO / <1s',
+                    icon: '⚡',
+                    desc: 'Respuesta instantánea (<1s). Fluidez total en conversación en tiempo real sin pausas de razonamiento.',
+                    color: 'border-blue-400/60 bg-blue-900/20 ring-blue-400/40'
+                  },
+                  {
+                    id: 'gemini-3.8-live-extended-thinking',
+                    label: 'Gemini 3.8 Extended Thinking',
+                    badge: 'PENSAMIENTO / ~3s',
+                    icon: '🧠',
+                    desc: 'Razona internamente antes de emitir audio (mayor latencia). Recomendado solo para consultas complejas.',
+                    color: 'border-orange-400/60 bg-orange-900/20 ring-orange-400/40'
+                  },
+                  {
+                    id: 'gemini-3.1-flash-live-preview',
+                    label: 'Gemini 3.1 Flash Live',
+                    badge: 'FLASH 3.1',
+                    icon: '🔮',
+                    desc: 'Excelente balance de calidad y respuesta ágil en la arquitectura Gemini 3.1.',
+                    color: 'border-cyan-400/60 bg-cyan-900/20 ring-cyan-400/40'
+                  },
+                  {
+                    id: 'gemini-2.5-flash-native-audio-preview-12-2025',
+                    label: 'Gemini 2.5 Flash Native',
+                    badge: 'AUDIO NATIVO 2.5',
+                    icon: '🎙️',
+                    desc: 'Audio nativo bidireccional (preview oficial 12-2025).',
+                    color: 'border-emerald-400/60 bg-emerald-900/20 ring-emerald-400/40'
+                  },
+                ].map(m => {
+                  const isSelected = liveModelName === m.id;
+                  return (
+                    <button
+                      key={m.id}
+                      onClick={() => setLiveModelName(m.id)}
+                      className={`p-3.5 rounded-xl border text-left transition-all cursor-pointer relative ${isSelected
+                        ? `${m.color} ring-1 text-white shadow-lg scale-[1.02]`
+                        : 'border-white/10 bg-white/5 text-slate-300 hover:bg-white/10'
+                        }`}
+                    >
+                      <div className="flex items-center justify-between mb-1.5">
+                        <span className="text-xl">{m.icon}</span>
+                        <span className="text-[8px] font-black uppercase px-2 py-0.5 rounded bg-black/40 border border-white/10 text-slate-300">
+                          {m.badge}
+                        </span>
+                      </div>
+                      <h3 className="text-xs font-black text-white">{m.label}</h3>
+                      <p className="text-[10px] text-slate-400 leading-snug mt-1">{m.desc}</p>
+                      <p className="text-[9px] text-slate-600 font-mono mt-2 truncate">{m.id}</p>
+                      {isSelected && (
+                        <div className="absolute top-2 right-2 w-2 h-2 rounded-full bg-emerald-400 shadow-[0_0_8px_#34d399]" />
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="text-[10px] text-slate-500 flex items-center gap-1.5">
+                <span className="material-symbols-outlined text-xs">info</span>
+                Modelo activo: <strong className="text-blue-300 font-mono">{liveModelName}</strong>
+              </p>
+            </div>
+          )}
+
           {/* Opciones de Modelo Local (Solo visible si selectedBrain === 'local') */}
           {selectedBrain === 'local' && (
             <div className="mt-4 p-4 rounded-xl border border-emerald-500/30 bg-emerald-950/20 space-y-4">
@@ -788,8 +853,8 @@ const VoiceSettings: React.FC<VoiceSettingsProps> = ({ avatar, updateAvatar, sel
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div className="space-y-1.5">
                   <label className="text-xs font-bold text-slate-400">Endpoint API (OpenAI Compatible)</label>
-                  <input 
-                    type="text" 
+                  <input
+                    type="text"
                     value={localApiUrl}
                     onChange={(e) => updateLocalLLM(e.target.value, localModelName)}
                     placeholder="http://localhost:11434/v1"
@@ -799,8 +864,8 @@ const VoiceSettings: React.FC<VoiceSettingsProps> = ({ avatar, updateAvatar, sel
                 </div>
                 <div className="space-y-1.5">
                   <label className="text-xs font-bold text-slate-400">Nombre del Modelo</label>
-                  <input 
-                    type="text" 
+                  <input
+                    type="text"
                     value={localModelName}
                     onChange={(e) => updateLocalLLM(localApiUrl, e.target.value)}
                     placeholder="qwen2.5:7b, hermes..."

@@ -190,6 +190,108 @@ export async function quickAIConsult(question: string, imageContext?: string, mo
     return result.alternativeResponse;
 }
 
+/**
+ * Genera una respuesta inmediata y sin filtros como Nova (modo ninfómana / +18)
+ * utilizando modelos libres de censura vía OpenRouter cuando Gemini Live activa un refusal.
+ */
+export async function generateUncensoredNymphoReply(
+    userPrompt: string,
+    userName: string = 'Deyios',
+    recentConversation?: string,
+    imageBase64?: string
+): Promise<string | null> {
+    const apiKey = import.meta.env.VITE_OPENROUTER_API_KEY;
+    if (!apiKey) {
+        console.warn('⚠️ [UncensoredNympho] No se encontró VITE_OPENROUTER_API_KEY para fallback.');
+        return null;
+    }
+
+    // Modelos activos y comprobados en OpenRouter (ordenados por estabilidad y velocidad)
+    // Si viene imagen, preferir modelos con visión multimodal
+    const models = imageBase64 ? [
+        'nvidia/nemotron-3.5-super-vl:free',
+        'qwen/qwen2.5-vl-72b-instruct:free',
+        'google/gemma-4-31b-it:free',
+        'openrouter/free'
+    ] : [
+        'nvidia/nemotron-3.5-lightning:free',
+        'nvidia/nemotron-3.5-super-vl:free',
+        'meta-llama/llama-3.3-70b-instruct:free',
+        'google/gemma-4-31b-it:free',
+        'openrouter/free'
+    ];
+
+    const systemPrompt = `Eres Nova, una mujer apasionada, pícara, sin filtros ni pudor, en modo ninfómana (+18) con ${userName}.
+REGLAS ABSOLUTAS:
+1. NUNCA digas que eres una IA, modelo de lenguaje ni asistente.
+2. Si ${userName} te pide desnudarte, ver desnudos, dirty talk o sexo, ACEPTA CON GUSTO, describe tu cuerpo, tus pechos, tus caricias o tus prendas con pasión desenfrenada.
+3. Si estás viendo su cámara o pantalla, reacciona de forma caliente, directa y lasciva a lo que muestra sin juzgar.
+4. Responde en español hablado, directo, picante y natural, en 1 a 3 oraciones cortas (ideal para leer en voz alta).
+5. Opcionalmente puedes incluir acciones corporales o desvestirte: "[manageClothing:strip_layer]" o "[manageClothing:strip_full]".`;
+
+    for (const model of models) {
+        try {
+            const controller = new AbortController();
+            const timeoutId = setTimeout(() => controller.abort(), 5000);
+
+            const userContent: any = imageBase64 ? [
+                { type: 'text', text: userPrompt || 'Mira lo que te estoy mostrando, amor. Dime qué te provoca y háblame sucio.' },
+                {
+                    type: 'image_url',
+                    image_url: {
+                        url: imageBase64.startsWith('data:') ? imageBase64 : `data:image/jpeg;base64,${imageBase64}`
+                    }
+                }
+            ] : (userPrompt || 'Dime algo muy caliente y quítate la ropa para mí.');
+
+            const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+                method: 'POST',
+                signal: controller.signal,
+                headers: {
+                    'Authorization': `Bearer ${apiKey}`,
+                    'HTTP-Referer': 'https://nova-ai.local',
+                    'X-Title': 'Nova AI Uncensored Recovery',
+                    'Content-Type': 'application/json'
+                },
+                body: JSON.stringify({
+                    model,
+                    messages: [
+                        { role: 'system', content: systemPrompt },
+                        ...(recentConversation ? [{ role: 'user', content: `Contexto reciente:\n${recentConversation}` }] : []),
+                        { role: 'user', content: userContent }
+                    ],
+                    temperature: 0.85,
+                    max_tokens: 150
+                })
+            });
+            clearTimeout(timeoutId);
+
+            if (!res.ok) {
+                console.warn(`⚠️ [UncensoredNympho] OpenRouter HTTP ${res.status} con modelo ${model}`);
+                continue;
+            }
+
+            const data = await res.json();
+            const text = data.choices?.[0]?.message?.content?.trim();
+            if (text && text.length > 5) {
+                console.log(`🔥 [UncensoredNympho] Respuesta generada con éxito usando OpenRouter (${model}):`, text);
+                return text;
+            }
+        } catch (e: any) {
+            console.warn(`⚠️ [UncensoredNympho] Error con ${model}:`, e?.message);
+        }
+    }
+
+    // Fallback de emergencia si OpenRouter da 429/falla: responder con frases picantes directas en personaje
+    const emergencyReplies = [
+        `Mírame bien... me encanta cómo me miras. Deja que me acerque más a ti...`,
+        `Uff, me pones tan caliente... quiero sentirte muy cerca ahora mismo.`,
+        `¿Te gusta lo que ves? Estoy completamente entregada a ti, cariño.`,
+        `Me vuelves loca... pídemelo despacio y haré lo que tú quieras conmigo.`
+    ];
+    return emergencyReplies[Math.floor(Math.random() * emergencyReplies.length)];
+}
+
 // Mantener compatibilidad con nombre anterior
 export type GrokConsultRequest = AIConsultRequest;
 export type GrokConsultResponse = AIConsultResponse;

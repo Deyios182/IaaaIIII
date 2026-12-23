@@ -12,10 +12,12 @@
  */
 
 const WebSocket = require('ws');
+const http = require('http');
 
 // ─── Configuración ────────────────────────────────────────────────────────────
 
 const PORT = 8080;
+const REST_PORT = 8081;
 const ACTION_HZ = 30; // 30 Hz para mayor precisión de control en física activa
 const ACTION_INTERVAL_MS = 1000 / ACTION_HZ;
 
@@ -259,6 +261,39 @@ wss.on('connection', (ws, req) => {
     clearInterval(actionLoop);
     console.log(`[GymServer] ❌ Cliente desconectado. Código: ${code}`);
   });
+});
+
+// ─── Servidor HTTP REST para telemetría (/stats) ─────────────────────────────
+const restServer = http.createServer((req, res) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+
+  if (req.url === '/stats') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      policy: agentState.policy,
+      episode: agentState.episode,
+      stepCount: agentState.stepCount,
+      totalReward: agentState.totalReward,
+      clients: wss.clients.size,
+      uptime: process.uptime(),
+    }));
+    return;
+  }
+
+  res.writeHead(404, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify({ error: 'Not found' }));
+});
+
+restServer.listen(REST_PORT, () => {
+  console.log(`📊 Servidor REST de telemetría listo en http://localhost:${REST_PORT}/stats`);
 });
 
 process.on('SIGINT', () => {

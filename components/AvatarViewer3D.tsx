@@ -18,12 +18,14 @@ import { InteractionSystem } from '../utils/interactionSystem';
 import { MaterialManager } from '../utils/materialManager';
 import { ProceduralAnimator } from '../utils/proceduralAnimations';
 import { gestureRegistry } from '../utils/gestureRegistry';
+import { animationMemory } from '../services/AnimationMemoryService';
 import { idleOverrideRegistry, type IdleSlotId } from '../utils/idleOverrideRegistry';
 import { getPropManager } from '../utils/propManager';
 import { isMixamoAnimation, isGenericFKAnimation, retargetMixamoClip, getModelBoneNames } from '../utils/mixamoRetargeter';
 import { loadVmdAnimationClip, loadVmdCameraClip, MmdLegIkController } from '../utils/vmdLoader';
 import { isClothingOrNudityMorph, isFacialMorph } from '../utils/vmdRetargeter';
 import { loadPMXModel, invalidatePMXModelCache, type PMXModelResult } from '../utils/pmxLoader';
+import { getSelectedTongue } from '../utils/tongueStore';
 import { SimplexNoise } from '../utils/perlin';
 import { AvatarInteractionLayer, type InteractionLayerRef } from './AvatarInteractionLayer';
 import { InteractionToolbar, type InteractionTool } from './InteractionToolbar';
@@ -219,12 +221,14 @@ function AvatarModelInner({
     const jigglePhysicsRef = useRef<JigglePhysicsSystem | null>(null);
     // Ref para IK Solver nativo de MMD / PMX (resuelve rodillas y piernas para animación VMD)
     const ikSolverRef = useRef<any>(null);
+    const prevExternalAnimPlayingRef = useRef<boolean>(false);
     const legIkControllerRef = useRef<MmdLegIkController | null>(null);
     const activeClipActionRef = useRef<THREE.AnimationAction | null>(null);
     // TRUE solo cuando la animación activa tiene tracks IK (animaciones VMD). Cuando es FALSE
     // (animaciones Mixamo/FK), el IK Solver NO debe correr para no pisar las rotaciones FK.
     const hasIKTracksRef = useRef<boolean>(false);
     const activeClipHasMorphsRef = useRef<boolean>(false);
+    const activeClipHasArmsRef = useRef<boolean>(false);
     const ccdikLoggedRef = useRef<boolean>(false);
     // Audio sincronizado con la animación activa
     const animAudioRef = useRef<HTMLAudioElement | null>(null);
@@ -238,6 +242,10 @@ function AvatarModelInner({
     // Caches pre-computados para eliminar completamente los .traverse dentro de useFrame
     const cachedSkinnedMeshesRef = useRef<THREE.SkinnedMesh[]>([]);
     const cachedClothingMorphsRef = useRef<{ mesh: THREE.Mesh; indices: number[] }[]>([]);
+    const cachedMouthOpenIndicesRef = useRef<{ mesh: THREE.Mesh; indices: number[] }[]>([]);
+    const cachedMouthAllIndicesRef = useRef<{ mesh: THREE.Mesh; indices: number[] }[]>([]);
+    const cachedBlinkLeftIndicesRef = useRef<{ mesh: THREE.Mesh; indices: number[] }[]>([]);
+    const cachedBlinkRightIndicesRef = useRef<{ mesh: THREE.Mesh; indices: number[] }[]>([]);
 
     // Inicializar o sincronizar el IK Solver y capturar la postura prístina si el modelo cargado lo provee
     useEffect(() => {
@@ -249,6 +257,10 @@ function AvatarModelInner({
 
             cachedSkinnedMeshesRef.current = [];
             cachedClothingMorphsRef.current = [];
+            cachedMouthOpenIndicesRef.current = [];
+            cachedMouthAllIndicesRef.current = [];
+            cachedBlinkLeftIndicesRef.current = [];
+            cachedBlinkRightIndicesRef.current = [];
 
             modelData.scene.updateMatrixWorld(true);
             modelData.scene.traverse((child: any) => {
@@ -261,18 +273,62 @@ function AvatarModelInner({
                 }
                 if (child.isSkinnedMesh && child.skeleton) {
                     cachedSkinnedMeshesRef.current.push(child);
+                    // 🛡️ Prevenir desaparición del modelo al animar (Frustum Culling en SkinnedMesh)
+                    child.frustumCulled = false;
+                }
+                if (child.isMesh) {
+                    child.frustumCulled = false;
                 }
                 if (child.isMesh && child.morphTargetDictionary && child.morphTargetInfluences) {
                     const dict = child.morphTargetDictionary;
                     const clothingIndices: number[] = [];
+                    const mouthOpenIndices: number[] = [];
+                    const mouthAllIndices: number[] = [];
+                    const blinkLIndices: number[] = [];
+                    const blinkRIndices: number[] = [];
+
+                    const blinkLKeys = ['eyeblinkleft', 'blink_l', 'fcl_eye_close_l', 'blink', 'まばたき', 'ウィンク', 'ウインク'];
+                    const blinkRKeys = ['eyeblinkright', 'blink_r', 'fcl_eye_close_r', 'まばたき', 'ウィンク右', 'ウインク右'];
+
                     for (const key in dict) {
+                        const idx = dict[key];
+                        if (idx === undefined) continue;
+                        const kl = key.toLowerCase();
+
                         if (isClothingOrNudityMorph(key) || !isFacialMorph(key)) {
-                            const idx = dict[key];
-                            if (idx !== undefined) clothingIndices.push(idx);
+                            clothingIndices.push(idx);
+                        }
+
+                        if (kl.includes('open') || kl.includes('aa') || kl === 'あ' || kl === 'ワ' || kl === 'わ') {
+                            mouthOpenIndices.push(idx);
+                        }
+                        if (kl.includes('open') || kl.includes('aa') || kl === 'あ' || kl === 'ワ' || kl === 'わ' ||
+                            (kl.includes('mouth') && !kl.includes('smile') && !kl.includes('frown'))) {
+                            mouthAllIndices.push(idx);
+                        }
+
+                        if (blinkLKeys.some(bk => kl === bk.toLowerCase())) {
+                            blinkLIndices.push(idx);
+                        }
+                        if (blinkRKeys.some(bk => kl === bk.toLowerCase())) {
+                            blinkRIndices.push(idx);
                         }
                     }
+
                     if (clothingIndices.length > 0) {
                         cachedClothingMorphsRef.current.push({ mesh: child, indices: clothingIndices });
+                    }
+                    if (mouthOpenIndices.length > 0) {
+                        cachedMouthOpenIndicesRef.current.push({ mesh: child, indices: mouthOpenIndices });
+                    }
+                    if (mouthAllIndices.length > 0) {
+                        cachedMouthAllIndicesRef.current.push({ mesh: child, indices: mouthAllIndices });
+                    }
+                    if (blinkLIndices.length > 0) {
+                        cachedBlinkLeftIndicesRef.current.push({ mesh: child, indices: blinkLIndices });
+                    }
+                    if (blinkRIndices.length > 0) {
+                        cachedBlinkRightIndicesRef.current.push({ mesh: child, indices: blinkRIndices });
                     }
                 }
             });
@@ -298,6 +354,7 @@ function AvatarModelInner({
             if (typeof window !== 'undefined') {
                 (window as any).__activeAvatarScene = modelData.scene;
                 (window as any).__activeAvatarIsPMX = isPMX;
+                (window as any).__activeHeadBone = headBoneRef.current || null;
                 window.dispatchEvent(new CustomEvent('nova-avatar-scene-ready', { detail: { scene: modelData.scene, isPMX } }));
             }
         }
@@ -343,9 +400,75 @@ function AvatarModelInner({
     // Refs específicos para GrokAni / Anime
     const tongueRef = useRef<number | null>(null);
     const tongueMeshRef = useRef<THREE.Mesh | null>(null);
+    const proceduralTongueRef = useRef<THREE.Mesh | null>(null);
+    const customTongueSceneRef = useRef<THREE.Object3D | null>(null);
+    const tonguePhysicsRef = useRef({ rotX: 0.45, rotZ: 0, velX: 0, velZ: 0, prevHeadPos: new THREE.Vector3(), hasPrev: false });
+
+    useEffect(() => {
+        let cancelled = false;
+        const loadCustomTongue = async () => {
+            if (customTongueSceneRef.current) {
+                customTongueSceneRef.current.parent?.remove(customTongueSceneRef.current);
+                customTongueSceneRef.current = null;
+            }
+            const sel = await getSelectedTongue();
+            if (!sel || cancelled) return;
+            try {
+                const res = await loadPMXModel(sel.url, sel.entryPath);
+                if (cancelled) return;
+                res.scene.traverse((n: THREE.Object3D) => {
+                    if ((n as any).isMesh) {
+                        n.frustumCulled = false;
+                        const mats = Array.isArray((n as any).material) ? (n as any).material : [(n as any).material];
+                        mats.forEach((m: any) => {
+                            if (m) {
+                                const isPlaceholder = m.map && (!m.map.image || (m.map.image.width <= 2 && m.map.image.height <= 2));
+                                if (isPlaceholder) {
+                                    m.map = null;
+                                }
+                                if (m.color && !m.map) {
+                                    const matName = (m.name || '').toLowerCase();
+                                    const isPiercing = /pierc|ピアス|metal|金属|ring|silver|gold/.test(matName);
+                                    m.color.set(isPiercing ? '#e0e0e0' : '#ff6b8b');
+                                }
+                                m.needsUpdate = true;
+                            }
+                        });
+                    }
+                });
+                // Centrar geometría y calcular tamaño base para normalizar a ~8.5cm en mundo
+                const pivot = new THREE.Group();
+                pivot.visible = false;
+                pivot.add(res.scene);
+                const box = new THREE.Box3().setFromObject(res.scene);
+                const size = new THREE.Vector3();
+                const center = new THREE.Vector3();
+                box.getSize(size);
+                box.getCenter(center);
+                res.scene.position.sub(center);
+                const maxDim = Math.max(size.x, size.y, size.z, 0.001);
+                pivot.userData._baseNormScale = 0.095 / maxDim;
+                customTongueSceneRef.current = pivot;
+                if (headBoneRef.current) {
+                    headBoneRef.current.add(pivot);
+                }
+                console.log('👅 [AvatarViewer3D] Lengua 3D personalizada cargada. size:', size.toArray().map(v => v.toFixed(3)), 'center:', center.toArray().map(v => v.toFixed(3)), 'baseNormScale:', pivot.userData._baseNormScale.toFixed(5));
+            } catch (err) {
+                console.error('❌ [AvatarViewer3D] Error cargando lengua 3D:', err);
+            }
+        };
+        loadCustomTongue();
+        window.addEventListener('nova-tongue-changed', loadCustomTongue);
+        return () => {
+            cancelled = true;
+            window.removeEventListener('nova-tongue-changed', loadCustomTongue);
+        };
+    }, []);
 
     // Refs de huesos estándar
     const headBoneRef = useRef<THREE.Bone | null>(null);
+    const liveMocapPoseRef = useRef<any | null>(null);
+    const creatorQuietModeRef = useRef<boolean>(false);
     const rightArmRef = useRef<THREE.Bone | null>(null);
     const leftArmRef = useRef<THREE.Bone | null>(null);
     const rightArmOriginalRot = useRef<THREE.Euler | null>(null); // Rotación original
@@ -415,7 +538,7 @@ function AvatarModelInner({
     const leftFootRef = useRef<THREE.Bone | null>(null);
     const rightFootRef = useRef<THREE.Bone | null>(null);
     const bootsMeshRef = useRef<THREE.Mesh | null>(null);
-    const armatureSyncMapRef = useRef<{ secondary: THREE.Bone, primary: THREE.Bone, offsetPos: THREE.Vector3, offsetQuat: THREE.Quaternion }[]>([]);
+    const armatureSyncMapRef = useRef<{ secondary: THREE.Bone, primary: THREE.Bone, offsetPos: THREE.Vector3, offsetQuat: THREE.Quaternion, manualOffsetY: number }[]>([]);
 
     const debugDumpCount = useRef(0); // Counter for hierarchy dump
 
@@ -447,11 +570,11 @@ function AvatarModelInner({
     // --- IDLE CYCLE STATE REFS (5-state organic idle rotation) ---
     type IdleState = 'relaxed' | 'weight_shift' | 'cute_waist' | 'thoughtful' | 'curious_look';
     const IDLE_STATES: IdleState[] = ['relaxed', 'weight_shift', 'cute_waist', 'thoughtful', 'curious_look'];
-    const currentIdleStateRef = useRef<IdleState>('relaxed');
-    const nextIdleSwitchTimeRef = useRef<number>(12 + Math.random() * 6); // First switch 12-18s
+    const currentIdleStateRef = useRef<IdleState>('cute_waist');
+    const nextIdleSwitchTimeRef = useRef<number>(7 + Math.random() * 4); // First switch 7-11s
     const idleStateTimerRef = useRef<number>(0);
-    const idleBlendRef = useRef<number>(0); // 0 = previous state, 1 = current state
-    const prevIdleStateRef = useRef<IdleState>('relaxed');
+    const idleBlendRef = useRef<number>(1); // Empieza directamente en pose orgánica sin esperar blend
+    const prevIdleStateRef = useRef<IdleState>('weight_shift');
     // Ref to track speech gestures smoothly
     const speechGesturePhaseRef = useRef<number>(0);
     const prevSpeechStyleRef = useRef<number>(-1);
@@ -463,6 +586,12 @@ function AvatarModelInner({
 
     // Helper para reproducir una animación de override para un slot de idle o habla
     const checkAndTriggerSlotOverride = useCallback((slotId: IdleSlotId, loop: boolean = false) => {
+        // 🔒 Si una animación externa explícita (baile, coreografía, gesto) ya está sonando/reproduciéndose,
+        // NUNCA debe ser interrumpida ni pisada por un slot override automático de idle o habla
+        if (externalAnimPlayingRef.current && !activeOverrideSlotRef.current) {
+            return false;
+        }
+
         const animName = idleOverrideRegistry.getOverride(slotId);
         if (!animName) return false;
 
@@ -519,11 +648,29 @@ function AvatarModelInner({
     // Structure: { [uuid]: { velocity: 0, rotation: 0, baseRot: THREE.Euler } }
     const swayState = useRef<Record<string, { velocity: number, rotation: number, baseRot: THREE.Euler }>>({});
 
+    const lastDragTargetRef = useRef<string | null>(null);
+    const lastDragMouseRef = useRef<{ x: number; y: number } | null>(null);
+
     // LISTENER PARA ARRASTRAR (Drag-to-Jiggle)
     useEffect(() => {
         const handleDragMove = (e: MouseEvent) => {
             if (dragState.current.active) {
                 dragState.current.currentY = e.clientY;
+            }
+            if (lastDragTargetRef.current && jigglePhysicsRef.current) {
+                if (lastDragMouseRef.current) {
+                    const dx = e.clientX - lastDragMouseRef.current.x;
+                    const dy = e.clientY - lastDragMouseRef.current.y;
+                    if (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) {
+                        const pullDelta = new THREE.Vector3(
+                            THREE.MathUtils.clamp(-dy * 0.001, -0.015, 0.015),
+                            THREE.MathUtils.clamp(dx * 0.001, -0.015, 0.015),
+                            0
+                        );
+                        jigglePhysicsRef.current.setGrabOffset(lastDragTargetRef.current, pullDelta);
+                    }
+                }
+                lastDragMouseRef.current = { x: e.clientX, y: e.clientY };
             }
         };
         const handleDragUp = () => {
@@ -531,6 +678,9 @@ function AvatarModelInner({
                 dragState.current.active = false;
                 console.log('🍒 Soltando rebote!');
             }
+            lastDragTargetRef.current = null;
+            lastDragMouseRef.current = null;
+            jigglePhysicsRef.current?.releaseGrab();
         };
         window.addEventListener('mousemove', handleDragMove);
         window.addEventListener('mouseup', handleDragUp);
@@ -556,7 +706,7 @@ function AvatarModelInner({
             // Mapeo básico de emociones a morphs comunes
             // Añadimos morphs de cierre ('sil', 'mouthclose') a la lista de reseteo
             // porque forzarlos a 1.0 en reposo estaba causando una sonrisa forzada/mueca.
-            const morphsToReset = ['BrowsDown', 'BrowsUp', 'Smile', 'Frown', 'MouthOpen', 'Joy', 'Fun', 'Angry', 'Sorrow', 'Fcl_ALL_Joy', 'Fcl_ALL_Fun', 'Fcl_ALL_Angry', 'Fcl_ALL_Sorrow', 'Fcl_MTH_Joy', 'Fcl_MTH_Fun', 'Grin', 'Laugh', 'Ahegao', 'Teeth', 'Happy', 'sil', 'vrc.v_sil', 'mouthclose', 'fcl_mth_close', '笑い', 'にこり', '怒り', '困り', 'びっくり'];
+            const morphsToReset = ['BrowsDown', 'BrowsUp', 'Smile', 'Frown', 'MouthOpen', 'Joy', 'Fun', 'Angry', 'Sorrow', 'Fcl_ALL_Joy', 'Fcl_ALL_Fun', 'Fcl_ALL_Angry', 'Fcl_ALL_Sorrow', 'Fcl_MTH_Joy', 'Fcl_MTH_Fun', 'Grin', 'Laugh', 'Ahegao', 'Teeth', 'Happy', 'sil', 'vrc.v_sil', 'mouthclose', 'fcl_mth_close', '笑い', 'にこり', '怒り', '困り', 'びっくり', '赤面', '照れ', 'blush', 'cheek'];
             morphsToReset.forEach(m => {
                 // Búsqueda case insensitive con INCLUDES y FILTER para resetear TODOS los morphs que coincidan
                 const lowerM = m.toLowerCase();
@@ -591,6 +741,10 @@ function AvatarModelInner({
                 applyMorph('Joy', 0.7);
                 applyMorph('笑い', 0.7);
                 applyMorph('にこり', 0.7);
+                // Rubor cálido en emociones felices/animadas
+                applyMorph('Blush', 0.6);
+                applyMorph('赤面', 0.6);
+                applyMorph('照れ', 0.6);
             } else if (currentEmotion === 'sad') {
                 applyMorph('Frown', 0.8);
                 applyMorph('BrowsUp', 0.5);
@@ -601,6 +755,23 @@ function AvatarModelInner({
                 applyMorph('MouthOpen', 0.4);
                 applyMorph('Surprised', 0.8);
                 applyMorph('びっくり', 0.8);
+            } else if (currentEmotion === 'silly') {
+                applyMorph('Tongue', 1.0);
+                applyMorph('Ahegao', 0.8);
+                applyMorph('Bero', 1.0);
+                applyMorph('舌', 1.0);
+                applyMorph('MouthOpen', 0.5);
+                applyMorph('Joy', 0.5);
+                applyMorph('Blush', 0.8);
+                applyMorph('赤面', 0.8);
+                applyMorph('照れ', 0.8);
+            }
+
+            // En Hot Mode o estado íntimo, mantener un rubor suave natural y constante
+            if (isHotMode) {
+                applyMorph('Blush', 0.75, 0.08);
+                applyMorph('赤面', 0.75, 0.08);
+                applyMorph('照れ', 0.75, 0.08);
             }
         });
     };
@@ -652,9 +823,11 @@ function AvatarModelInner({
 
     // 🛑 Detener cualquier animación externa, clip o gesto activo y regresar suavemente a Idle
     const stopCurrentAnimation = useCallback(() => {
+        activeOverrideSlotRef.current = null;
         externalAnimPlayingRef.current = false;
         hasIKTracksRef.current = false;
         activeClipHasMorphsRef.current = false;
+        activeClipHasArmsRef.current = false;
         musicEnergyRef.current = 0;
         danceTimeRef.current = 0;
         isDancing.current = false;
@@ -698,6 +871,33 @@ function AvatarModelInner({
         console.log('🛑 [AvatarViewer3D] Animación, música, cámara y coreografía grupal detenidas por completo.');
     }, [resetToPristinePose]);
 
+    const consciousPoseLockUntilRef = useRef<number>(0);
+
+    // 🧘 Separación estricta de modos: cuando Nova usa control corporal consciente (poses/extremidades/dedos),
+    // detener cualquier animación VMD activa y bloquear idles automáticos (Dwarf Idle, Thinking, Look Around) por 12s.
+    useEffect(() => {
+        const handleConsciousBodyControl = (e: Event) => {
+            const detail = (e as CustomEvent)?.detail;
+            // Ignorar resets silenciosos a NEUTRAL/RELAX para no cortar animaciones innecesariamente
+            if (detail?.target === 'NEUTRAL' || detail?.pose === 'RELAX') return;
+            consciousPoseLockUntilRef.current = Date.now() + 12000;
+            if (externalAnimPlayingRef.current) {
+                console.log('🧘 [AvatarViewer3D] Control corporal consciente activado → deteniendo animación VMD para evitar mezcla.');
+                stopCurrentAnimation();
+            }
+        };
+        window.addEventListener('aiko-joint', handleConsciousBodyControl);
+        window.addEventListener('aiko-studio-joint', handleConsciousBodyControl);
+        window.addEventListener('aiko-movement', handleConsciousBodyControl);
+        window.addEventListener('aiko-hand-pose', handleConsciousBodyControl);
+        return () => {
+            window.removeEventListener('aiko-joint', handleConsciousBodyControl);
+            window.removeEventListener('aiko-studio-joint', handleConsciousBodyControl);
+            window.removeEventListener('aiko-movement', handleConsciousBodyControl);
+            window.removeEventListener('aiko-hand-pose', handleConsciousBodyControl);
+        };
+    }, [stopCurrentAnimation]);
+
     // 🎭 Despachador unificado de acciones (Clips de alta calidad vs Gestos Procedurales estándar)
     const executeAction = useCallback((actionName: string, customDuration?: number) => {
         if (!actionName || actionName === 'none') {
@@ -723,6 +923,7 @@ function AvatarModelInner({
 
         // Si es Idle o reset, asegurar reseteo suave a Idle
         if (cleanAction.toLowerCase().includes('idle')) {
+            activeOverrideSlotRef.current = null;
             externalAnimPlayingRef.current = false;
             if (animationManagerRef.current?.hasAnimation('Idle')) {
                 animationManagerRef.current.play('Idle', { priority: 10, loop: true, blendDuration: 0.5 });
@@ -747,6 +948,17 @@ function AvatarModelInner({
                     duration: customDuration || res.duration || 2.5
                 }
             }));
+        }
+
+        // Evitar que reacciones cortas (como laugh) pisen un baile o gesto recién iniciado
+        const isShortReaction = /^(laugh|giggle|chuckle|smile)$/i.test(cleanAction);
+        const lastMajorActionAt = (window as any).__lastMajorActionAt || 0;
+        if (isShortReaction && Date.now() - lastMajorActionAt < 12000) {
+            console.log(`🛡️ [AvatarViewer3D] Ignorando "${cleanAction}" para no interrumpir baile/gesto activo.`);
+            return;
+        }
+        if (!isShortReaction) {
+            (window as any).__lastMajorActionAt = Date.now();
         }
 
         // 1. Si existe en AnimationStore (VMD/MMD pack completo con audio, cámara y facial)
@@ -776,7 +988,6 @@ function AvatarModelInner({
                     console.log(`🏁 [AvatarViewer3D] Clip "${res.name}" terminado. Volviendo a Idle.`);
                     window.dispatchEvent(new CustomEvent('nova-action-ended', { detail: { action: res.name } }));
                     window.dispatchEvent(new CustomEvent('nova-animation-ended', { detail: { name: res.name } }));
-                    window.dispatchEvent(new CustomEvent('nova-action', { detail: { action: null } }));
                     stopCurrentAnimation();
                 }
             });
@@ -793,7 +1004,6 @@ function AvatarModelInner({
             setTimeout(() => {
                 window.dispatchEvent(new CustomEvent('nova-action-ended', { detail: { action: res.name } }));
                 window.dispatchEvent(new CustomEvent('nova-animation-ended', { detail: { name: res.name } }));
-                window.dispatchEvent(new CustomEvent('nova-action', { detail: { action: null } }));
             }, dur * 1000);
         }
     }, [stopCurrentAnimation]);
@@ -987,7 +1197,7 @@ function AvatarModelInner({
             // 1. RECORRIDO INICIAL Y FIX DE MATERIALES
             modelRef.current.traverse((child) => {
                 if (child instanceof THREE.Mesh) {
-                    // FIX CRÍTICO: Evita que desaparezcan partes de la cara al girar
+                    // FIX CRÍTICO: Evita que desaparezcan partes de la cara o el cuerpo al girar o animarse
                     child.frustumCulled = false;
 
                     // FIX CRÍTICO SHADER: Limpiar morphAttributes vacíos para prevenir 'MORPHTARGETS_COUNT undeclared identifier'
@@ -1222,6 +1432,11 @@ function AvatarModelInner({
                             mat.depthWrite = true;
                         } else if (!isDecal) {
                             // Ropa y accesorios: Por defecto sólidos y opacos para evitar que se transparenten
+                            // PolygonOffset para que la tela se dibuje por delante de la piel sin atravesarse
+                            mat.polygonOffset = true;
+                            mat.polygonOffsetFactor = -1.0;
+                            mat.polygonOffsetUnits = -1.0;
+
                             if (mat.opacity !== undefined && mat.opacity < 0.85) {
                                 // Ropa con transparencia intencional real (velos, encajes)
                                 mat.transparent = true;
@@ -1299,9 +1514,29 @@ function AvatarModelInner({
                     const name = child.name.toLowerCase();
 
                     // DETECCIÓN DE PARTES ESPECIALES
-                    // CRÍTICO: Ocultar el blush o sombras de sticker por defecto en modelos no-PMX (cubre toda la cara o ensucia el cuello)
-                    if (!isPMX && (name.includes('blush') || name.includes('sombra') || (name.includes('shadow') && (name.includes('face') || name.includes('decal'))))) {
-                        if (SHOW_VERBOSE_LOGS) console.log('😊 Ocultando mesh especial (blush/shadow):', child.name);
+                    // Si es blush / rubor, NO ocultarlo: configurarlo como decal translúcido suave sobre la piel
+                    if (name.includes('blush') || name.includes('cheek') || name.includes('頬') || name.includes('赤面') || name.includes('照れ')) {
+                        child.visible = true;
+                        child.renderOrder = 2; // Dibujar justo después de la piel
+                        const mats = Array.isArray(child.material) ? child.material : [child.material];
+                        mats.forEach((m: any) => {
+                            if (m) {
+                                m.transparent = true;
+                                m.depthWrite = false;
+                                m.depthTest = true;
+                                m.polygonOffset = true;
+                                m.polygonOffsetFactor = -2;
+                                m.polygonOffsetUnits = -2;
+                                if (m.opacity === undefined || m.opacity < 0.2) m.opacity = 0.85;
+                                if (m.color && (!m.map || (m.color.r === 0 && m.color.g === 0 && m.color.b === 0))) {
+                                    m.color.setHex(0xff7088); // Tono sonrojado rosado/cálido
+                                }
+                                m.needsUpdate = true;
+                            }
+                        });
+                        if (SHOW_VERBOSE_LOGS) console.log('🌸 Activando y calibrando mesh de blush/rubor:', child.name);
+                    } else if (!isPMX && (name.includes('sombra') || (name.includes('shadow') && (name.includes('face') || name.includes('decal'))))) {
+                        if (SHOW_VERBOSE_LOGS) console.log('😊 Ocultando mesh especial de sombras sucias:', child.name);
                         child.visible = false;
                     } else if (name.includes('sticker001 1') || name.includes('sticker001_1')) {
                         stickerVeinRef.current = child; // Anger
@@ -1578,10 +1813,11 @@ function AvatarModelInner({
                     // Nombres reales encontrados: DEF-breast.L, DEF-breast.R, etc.
                     const exactName = child.name;
 
-                    if (name === 'def-breast.l' || name === 'def-breast.001.l' || exactName === 'breast_master.L') {
+                    // Priorizar hueso raíz del pecho (def-breast.l / breast_master.L) y NO sobrescribirlo con el sub-hueso de punta (.001)
+                    if (name === 'def-breast.l' || exactName === 'breast_master.L' || (name === 'def-breast.001.l' && !leftBreastRef.current)) {
                         leftBreastRef.current = child as any;
                     }
-                    if (name === 'def-breast.r' || name === 'def-breast.001.r' || exactName === 'breast_master.R') {
+                    if (name === 'def-breast.r' || exactName === 'breast_master.R' || (name === 'def-breast.001.r' && !rightBreastRef.current)) {
                         rightBreastRef.current = child as any;
                     }
                     // Búsqueda de huesos deformadores para glúteos (Inglés + Japonés PMX / MMD)
@@ -2082,7 +2318,7 @@ function AvatarModelInner({
                 animManager.play('Idle', { blendDuration: 0 });
                 console.log(`🎬 AnimationManager: ${filteredAnims.length} clips cargados y jugando Idle`);
             } else {
-                console.warn('⚠️ No hay animaciones en el modelo - AnimationManager no inicializado');
+                console.debug('\u2139\ufe0f [AvatarViewer3D] Modelo sin animaciones internas - usando VMD externos (comportamiento normal)');
             }
 
             // EXTREME FALLBACK: La mandíbula (jaw) SIEMPRE es hija directa de la cabeza real.
@@ -2438,11 +2674,27 @@ function AvatarModelInner({
                         const offsetPos = isExactDuplicate ? new THREE.Vector3(0, 0, 0) : secPos.clone().sub(bestPrimWPos).applyQuaternion(primWQuatInv);
                         const offsetQuat = isExactDuplicate ? new THREE.Quaternion() : primWQuatInv.clone().multiply(secQuat);
 
+                        const manualOffsets = {
+                            pelvis: 0.0, spine: 0.0, chest: 0.0, breast: 0.0,
+                            neck: 0.0, head: 0.0, leg: 0.0, arm: 0.0
+                        };
+                        const sName = sec.name.toLowerCase();
+                        let manualOffsetY = 0.0;
+                        if (sName.includes('pelvis')) manualOffsetY = manualOffsets.pelvis;
+                        else if (sName.includes('spine')) manualOffsetY = manualOffsets.spine;
+                        else if (sName.includes('chest')) manualOffsetY = manualOffsets.chest;
+                        else if (sName.includes('breast')) manualOffsetY = manualOffsets.breast;
+                        else if (sName.includes('neck')) manualOffsetY = manualOffsets.neck;
+                        else if (sName.includes('head') || sName.includes('eye')) manualOffsetY = manualOffsets.head;
+                        else if (sName.includes('leg') || sName.includes('thigh') || sName.includes('calf') || sName.includes('foot') || sName.includes('toe')) manualOffsetY = manualOffsets.leg;
+                        else if (sName.includes('arm') || sName.includes('hand') || sName.includes('finger')) manualOffsetY = manualOffsets.arm;
+
                         armatureSyncMapRef.current.push({
                             secondary: sec,
                             primary: closestPrim,
                             offsetPos,
-                            offsetQuat
+                            offsetQuat,
+                            manualOffsetY
                         });
                     }
                 });
@@ -2485,6 +2737,10 @@ function AvatarModelInner({
             // Mantener escala natural 1.0 para evitar distorsión de malla en animaciones
             if (leftBreastRef.current) leftBreastRef.current.scale.set(1.0, 1.0, 1.0);
             if (rightBreastRef.current) rightBreastRef.current.scale.set(1.0, 1.0, 1.0);
+
+            if (typeof window !== 'undefined') {
+                (window as any).__activeHeadBone = headBoneRef.current || null;
+            }
 
             // 3. Mood System - Estados anímicos persistentes
             moodSystemRef.current = new MoodSystem('calm');
@@ -2632,7 +2888,7 @@ function AvatarModelInner({
                 }
 
             };
-            if (isGrokAni) {
+            if (isGrokAni || (!isPMX && !modelUrl?.toLowerCase().includes('.pmx'))) {
                 forceArmsDown();
             } else {
                 if (rightArmRef.current) rightArmOriginalRot.current = rightArmRef.current.rotation.clone();
@@ -2717,6 +2973,13 @@ function AvatarModelInner({
         const handler = async (e: Event) => {
             const { url, name, type } = (e as CustomEvent).detail;
             if (!url || !modelRef.current) return;
+
+            // 🛡️ No dejar que idles automáticos (Dwarf Idle, Thinking, Look Around) interrumpan una pose consciente activa
+            const isAutoIdleAnim = /idle|thinking|look around|breathing|standing/i.test(name || '');
+            if (isAutoIdleAnim && Date.now() < consciousPoseLockUntilRef.current) {
+                console.log(`🛡️ [AvatarViewer3D] Bloqueando idle automático "${name}" mientras Nova mantiene pose consciente.`);
+                return;
+            }
 
             console.log(`🎬 Cargando animación externa: ${name} (.${type})`);
             if (typeof window !== 'undefined') {
@@ -2899,6 +3162,31 @@ function AvatarModelInner({
                                 : (!isPureFk && (!!clip.userData?.ikData || clip.tracks.some(t => t.name.includes('ＩＫ') || t.name.includes('IK'))));
                             hasIKTracksRef.current = clipHasIK;
                             activeClipHasMorphsRef.current = clip.tracks.some(t => t.name.includes('morphTargetInfluences'));
+                            let hasMeaningfulArmMovement = false;
+                            for (const t of clip.tracks) {
+                                const n = t.name.toLowerCase();
+                                if (n.includes('arm') || n.includes('hand') || t.name.includes('腕') || t.name.includes('手') || t.name.includes('ひじ') || t.name.includes('肘')) {
+                                    if (t.values && t.values.length > 0) {
+                                        const stride = t.getValueSize();
+                                        let changed = false;
+                                        // Compare all frames with the first frame
+                                        for (let i = stride; i < t.values.length; i += stride) {
+                                            for (let j = 0; j < stride; j++) {
+                                                if (Math.abs(t.values[i + j] - t.values[j]) > 0.001) {
+                                                    changed = true;
+                                                    break;
+                                                }
+                                            }
+                                            if (changed) break;
+                                        }
+                                        if (changed) {
+                                            hasMeaningfulArmMovement = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            activeClipHasArmsRef.current = hasMeaningfulArmMovement;
 
                             if (clipHasIK && clip.userData?.ikData) {
                                 if (!legIkControllerRef.current) {
@@ -2991,6 +3279,9 @@ function AvatarModelInner({
                                 animationManagerRef.current.stopAll(0);
                             }
 
+                            // Limpiar cualquier pose consciente / de dedos antes de reproducir una animación VMD
+                            ikControllerRef.current?.resetAllLimbs();
+
                             // Asegurar que el esqueleto esté 100% limpio en su postura neutra antes de arrancar
                             resetToPristinePose();
 
@@ -3056,7 +3347,6 @@ function AvatarModelInner({
                                     // 🔔 NOTIFICAR INMEDIATAMENTE AL SISTEMA QUE LA ANIMACIÓN TERMINÓ
                                     window.dispatchEvent(new CustomEvent('nova-action-ended', { detail: { action: name } }));
                                     window.dispatchEvent(new CustomEvent('nova-animation-ended', { detail: { name } }));
-                                    window.dispatchEvent(new CustomEvent('nova-action', { detail: { action: null } }));
 
                                     clipAction.fadeOut(0.4);
                                     setTimeout(() => {
@@ -3425,14 +3715,25 @@ function AvatarModelInner({
 
         const isExternalAnimPlaying = (animationManagerRef.current?.isPlayingExternal() ?? false) || externalAnimPlayingRef.current;
 
+        // Limpiar backup de huesos en transiciones de animación externa para no acumular Grants/IK previos
+        if (isPMX && ikSolverRef.current) {
+            if (isExternalAnimPlaying && !prevExternalAnimPlayingRef.current) {
+                ikSolverRef.current.reset?.();
+            } else if (!isExternalAnimPlaying && prevExternalAnimPlayingRef.current) {
+                ikSolverRef.current.clearBackup?.();
+            }
+        }
+        prevExternalAnimPlayingRef.current = isExternalAnimPlaying;
+
         const t = state.clock.elapsedTime;
 
-        // 1. En modelos PMX, restaurar huesos al estado post-mixer limpio para evitar acumulación continua
-        if (isPMX && ikSolverRef.current?.restoreBones) {
+        // 1. En modelos PMX con animación externa/VMD activa, restaurar huesos al estado post-mixer limpio
+        // para evitar acumulación continua de CCDIK/Grants. En Idle procedural NO restaurar, o borraría la pose orgánica a A-Pose.
+        if (isPMX && isExternalAnimPlaying && ikSolverRef.current?.restoreBones) {
             ikSolverRef.current.restoreBones();
         }
 
-        if (mixerRef.current) mixerRef.current.update(safeDelta);
+        if (mixerRef.current && !creatorQuietModeRef.current) mixerRef.current.update(safeDelta);
 
         // 🔒 BLINDAJE DE VESTIMENTA ULTRA-OPTIMIZADO (Zero .traverse, Zero GC)
         for (let i = 0; i < cachedClothingMorphsRef.current.length; i++) {
@@ -3446,8 +3747,8 @@ function AvatarModelInner({
             }
         }
 
-        // 2. En modelos PMX, guardar estado limpio del mixer
-        if (isPMX && ikSolverRef.current?.saveBones) {
+        // 2. En modelos PMX con animación externa/VMD activa, guardar estado limpio del mixer
+        if (isPMX && isExternalAnimPlaying && ikSolverRef.current?.saveBones) {
             ikSolverRef.current.saveBones();
         }
 
@@ -3461,7 +3762,7 @@ function AvatarModelInner({
             // 2. Aplicar Cinemática Inversa y Concesiones (Grants)
             if (ikSolverRef.current) {
                 if (typeof ikSolverRef.current.update === 'function') {
-                    ikSolverRef.current.update(hasIKTracksRef.current);
+                    ikSolverRef.current.update(hasIKTracksRef.current, !isExternalAnimPlaying);
                 }
             } else if (legIkControllerRef.current?.isEnabled()) {
                 const clipTime = activeClipActionRef.current ? activeClipActionRef.current.time : 0;
@@ -3475,7 +3776,7 @@ function AvatarModelInner({
         }
 
         // === ACTUALIZAR NUEVOS SISTEMAS (Solo si NO hay animación externa activa para evitar conflicto de mixers y velocidad 2x) ===
-        if (animationManagerRef.current && !isExternalAnimPlaying) animationManagerRef.current.update(safeDelta);
+        if (animationManagerRef.current && !externalAnimPlayingRef.current) animationManagerRef.current.update(safeDelta);
         if (proceduralAnimatorRef.current && !isExternalAnimPlaying) {
             let musicEnergy = 0;
             let isMusicPlaying = false;
@@ -3554,8 +3855,8 @@ function AvatarModelInner({
         // Inyectar el estado del baile actual (calculado en el frame anterior o actual)
         if (ikControllerRef.current?.isInitialized()) {
             ikControllerRef.current.setDanceState(musicEnergyRef.current, danceTimeRef.current);
-            // En modelos PMX o durante animación externa, no sobreescribir las piernas con el solver de Mixamo
-            ikControllerRef.current.update(delta, isExternalAnimPlaying || isPMX);
+            // Separación estricta: si hay animación VMD externa, skipLimbs=true y skipHands=true (cero mezcla con dedos ni brazos)
+            ikControllerRef.current.update(delta, isExternalAnimPlaying || isPMX, isExternalAnimPlaying);
         }
 
         // --- SINCRONIZACIÓN DE CABELLO SE MOVIÓ AL FINAL DEL FRAME ---
@@ -3569,7 +3870,7 @@ function AvatarModelInner({
         const isActionActive = !!action && action !== 'none' && action.toLowerCase() !== 'idle';
         const isProceduralPlaying = proceduralAnimatorRef.current?.isPlaying() ?? false;
         const isIdlePlaying = isPMX ? true : (animationManagerRef.current?.isPlaying('Idle') ?? true);
-        const proceduralLayerWeight = (!isActionActive && !isProceduralPlaying && !isExternalAnimPlaying) ? 1.0 : 0.0;
+        const proceduralLayerWeight = (!isActionActive && !isProceduralPlaying && (!isExternalAnimPlaying || (isPMX && !activeClipHasArmsRef.current))) ? 1.0 : 0.0;
 
         // --- 1. MOVIMIENTO "VIVO" AVANZADO (Procedural Animation) ---
         if (modelRef.current && !isExternalAnimPlaying) {
@@ -3667,10 +3968,14 @@ function AvatarModelInner({
             if (!isExternalAnimPlaying && !activeCustomPoseRef.current && proceduralLayerWeight > 0.01) {
 
                 // ── B0. ACTUALIZAR TIMER DEL CICLO IDLE ──
+                if (idleStateTimerRef.current === 0 && !activeOverrideSlotRef.current) {
+                    const initSlotId = `idle_${currentIdleStateRef.current}` as IdleSlotId;
+                    checkAndTriggerSlotOverride(initSlotId, true);
+                }
                 idleStateTimerRef.current += delta;
                 if (idleStateTimerRef.current >= nextIdleSwitchTimeRef.current) {
                     idleStateTimerRef.current = 0;
-                    nextIdleSwitchTimeRef.current = 11 + Math.random() * 6; // 11-17s por pose
+                    nextIdleSwitchTimeRef.current = 7 + Math.random() * 4; // 7-11s por pose para mayor dinamismo orgánico
                     prevIdleStateRef.current = currentIdleStateRef.current;
                     const others = IDLE_STATES.filter(s => s !== currentIdleStateRef.current);
                     const nextState = others[Math.floor(Math.random() * others.length)];
@@ -3686,9 +3991,9 @@ function AvatarModelInner({
                 idleBlendRef.current = Math.min(1, idleBlendRef.current + delta / 2.2);
                 const blend = THREE.MathUtils.smoothstep(idleBlendRef.current, 0, 1);
 
-                // Nympho / Hot mode multiplier
+                // Nympho / Hot mode multiplier (suave, sin balanceos exagerados)
                 const isNymphoMode = isHotMode;
-                const nymphoMult = isNymphoMode ? 2.2 : 1.0;
+                const nymphoMult = isNymphoMode ? 1.15 : 1.0;
                 const d2r = THREE.MathUtils.degToRad;
                 const breathPitch = inhale * (isNymphoMode ? 0.045 : 0.025) * moodInfluence.expressionIntensity;
 
@@ -3702,54 +4007,55 @@ function AvatarModelInner({
                     let rfaP = 0, rfaY = 0, rfaR = 0;
                     let headP = 0, headY = 0, headR = 0;
 
-                    // Baseline de descanso que elimina la A-Pose:
-                    // En PMX los brazos en bind pose apuntan hacia afuera (~40°). Para dejarlos al costado:
-                    // Brazo izquierdo: Z negativo (-38°). Brazo derecho: Z positivo (+38°).
-                    const baseArmLZ = isPMX ? d2r(-38) : d2r(-10);
-                    const baseArmLX = isPMX ? d2r(-4) : d2r(-68);
-                    const baseArmLY = isPMX ? d2r(10) : 0;
+                    // Baseline de descanso que elimina completamente la A-Pose y la pose de "percha" robótica:
+                    // En PMX: X negativo = brazo hacia ADELANTE, X positivo = brazo hacia ATRÁS.
+                    const baseArmLZ = isPMX ? d2r(-36) : d2r(-10);
+                    const baseArmLX = isPMX ? d2r(-10) : d2r(-68);
+                    const baseArmLY = isPMX ? d2r(16) : 0;
 
-                    const baseArmRZ = isPMX ? d2r(38) : d2r(10);
-                    const baseArmRX = isPMX ? d2r(-4) : d2r(-68);
-                    const baseArmRY = isPMX ? d2r(-10) : 0;
+                    const baseArmRZ = isPMX ? d2r(36) : d2r(10);
+                    const baseArmRX = isPMX ? d2r(-10) : d2r(-68);
+                    const baseArmRY = isPMX ? d2r(-16) : 0;
 
                     if (stateName === 'relaxed') {
-                        // 1. Casual Relaxed: caída natural de brazos a los lados, suave respiración
+                        // 1. Casual Relaxed asimétrico: brazos naturales cerca del cuerpo, piernas firmes en el suelo
                         sP = breathPitch + d2r(2);
-                        sY = Math.sin(t * 0.6) * d2r(2.5);
-                        sR = Math.cos(t * 0.4) * d2r(2);
+                        sY = Math.sin(t * 0.45) * d2r(1.5);
+                        sR = d2r(1.0);
 
-                        hY = Math.sin(t * 0.5) * d2r(2);
-                        hZ = Math.cos(t * 0.4) * d2r(2.5);
+                        hY = 0;
+                        hZ = 0;
 
-                        laP = baseArmLX + inhale * 0.02 + d2r(2);
-                        laY = baseArmLY;
-                        laR = baseArmLZ + Math.sin(t * 0.5) * d2r(1.5);
-                        lfaR = d2r(isPMX ? -16 : 14);
-                        lfaY = d2r(isPMX ? 12 : 0);
+                        laP = baseArmLX + inhale * 0.015 - d2r(4);
+                        laY = baseArmLY + d2r(6);
+                        laR = baseArmLZ + Math.sin(t * 0.45) * d2r(1.0);
+                        lfaP = isPMX ? d2r(-6) : d2r(18);
+                        lfaR = d2r(isPMX ? -12 : 14);
+                        lfaY = d2r(isPMX ? 24 : 0);
 
-                        raP = baseArmRX + inhale * 0.02 + d2r(2);
-                        raY = baseArmRY;
-                        raR = baseArmRZ - Math.sin(t * 0.5) * d2r(1.5);
-                        rfaR = d2r(isPMX ? 16 : 14);
-                        rfaY = d2r(isPMX ? -12 : 0);
+                        raP = baseArmRX + inhale * 0.015 - d2r(8);
+                        raY = baseArmRY - d2r(6);
+                        raR = baseArmRZ - Math.sin(t * 0.45) * d2r(1.0);
+                        rfaP = isPMX ? d2r(-8) : d2r(22);
+                        rfaR = d2r(isPMX ? 18 : 16);
+                        rfaY = d2r(isPMX ? -28 : 0);
 
-                        headY = Math.sin(t * 0.4) * d2r(2);
-                        headR = Math.cos(t * 0.3) * d2r(2);
+                        headY = Math.sin(t * 0.35) * d2r(2);
+                        headR = d2r(2.5);
 
                     } else if (stateName === 'cute_waist') {
-                        // 2. Cintura Cute: mano en la cadera/cintura, cadera ladeada femenina
-                        sP = d2r(5);
-                        sY = d2r(-4) + Math.sin(t * 0.4) * d2r(2);
-                        sR = d2r(5);
+                        // 2. Cintura Cute: mano en la cadera/cintura, piernas firmes (sin inclinar hips lateralmente)
+                        sP = d2r(4);
+                        sY = d2r(-3) + Math.sin(t * 0.4) * d2r(1.5);
+                        sR = d2r(2.5);
 
-                        hY = d2r(-4);
-                        hZ = d2r(8) + Math.sin(t * 0.35) * d2r(1.5);
+                        hY = 0;
+                        hZ = 0;
 
-                        // Brazo izquierdo: codo hacia afuera, antebrazo apuntando a la cintura
-                        laP = isPMX ? d2r(12) : d2r(-35);
-                        laY = isPMX ? d2r(22) : d2r(20);
-                        laR = isPMX ? d2r(-20) : d2r(-28);
+                        // Brazo izquierdo: codo hacia adelante-afuera, antebrazo apuntando a la cintura
+                        laP = isPMX ? d2r(-14) : d2r(-35);
+                        laY = isPMX ? d2r(20) : d2r(20);
+                        laR = isPMX ? d2r(-22) : d2r(-28);
                         lfaP = isPMX ? 0 : d2r(55);
                         lfaR = d2r(isPMX ? -62 : -25);
                         lfaY = d2r(isPMX ? 25 : 0);
@@ -3824,13 +4130,13 @@ function AvatarModelInner({
                         headR = d2r(5); // Inclinación dulce
 
                     } else if (stateName === 'weight_shift') {
-                        // 5. Curva Sensual: desplazamiento de cadera pronunciado, lordosis atractiva
-                        sP = (isNymphoMode ? d2r(-15) : d2r(-6)) * nymphoMult;
-                        sY = Math.sin(t * 0.45) * d2r(5);
-                        sR = Math.sin(t * 0.3) * d2r(5) * nymphoMult;
+                        // 5. Curva Sensual: cadera femenina firme y estable (sin bamboleo lateral)
+                        sP = (isNymphoMode ? d2r(-8) : d2r(-4)) * nymphoMult;
+                        sY = Math.sin(t * 0.3) * d2r(1.5);
+                        sR = d2r(2.0);
 
-                        hY = Math.sin(t * 0.4) * d2r(6) * nymphoMult;
-                        hZ = (d2r(-9) + Math.sin(t * 0.3) * d2r(2)) * nymphoMult;
+                        hY = d2r(-2);
+                        hZ = d2r(-4.5) * nymphoMult;
 
                         // Brazo izquierdo relajado
                         laP = baseArmLX + d2r(4);
@@ -3853,10 +4159,7 @@ function AvatarModelInner({
                     }
 
                     if (isNymphoMode) {
-                        sP -= d2r(12); // Arqueo lumbar adicional
-                        sR += Math.sin(t * 1.8) * d2r(2.5);
-                        hY += Math.sin(t * 1.2) * d2r(4);
-                        hZ += Math.cos(t * 1.0) * d2r(5);
+                        sP -= d2r(5); // Arqueo lumbar sutil y firme (sin balanceo lateral)
                     }
 
                     return { sP, sY, sR, hY, hZ, laP, laY, laR, raP, raY, raR, lfaP, lfaY, lfaR, rfaP, rfaY, rfaR, headP, headY, headR };
@@ -3920,127 +4223,48 @@ function AvatarModelInner({
                     headBoneRef.current.quaternion.slerp(headBoneRef.current.userData.baseQuat.clone().multiply(headDelta), 0.05);
                 }
 
-                // ── B4. BRAZOS + ANTEBRAZOS EN IDLE (POSTURAS ORGÁNICAS SIN A-POSE) ──
+                // Mantener siempre la postura orgánica de Idle en brazos (prohibiendo A-Pose)
+                // y sumar ademanes suaves de antebrazo/brazo hacia adelante al hablar (sin abrir en T/A ni temblar hombros).
                 const lipSyncVolume = lipSyncRef.current ? (lipSyncRef.current.getState?.()?.intensity ?? 0) : 0;
                 const isSpeechActive = isAiSpeaking || lipSyncVolume > 0.04;
+                const speechEnergy = isSpeechActive ? Math.min(1, Math.max(lipSyncVolume * 2.5, isAiSpeaking ? 0.7 : 0)) : 0;
+                const spPhase = speechGesturePhaseRef.current;
 
-                if (!isSpeechActive) {
-                    // Brazo Izquierdo
-                    if (leftArmRef.current && leftArmRef.current.userData.baseQuat) {
-                        const laDelta = new THREE.Quaternion().setFromEuler(new THREE.Euler(laP, laY, laR));
-                        leftArmRef.current.quaternion.copy(leftArmRef.current.userData.baseQuat.clone().multiply(laDelta));
-                    }
-                    // Antebrazo Izquierdo
-                    if (leftForeArmRef.current && leftForeArmRef.current.userData.baseQuat) {
-                        const lfaDelta = new THREE.Quaternion().setFromEuler(new THREE.Euler(lfaP, lfaY, lfaR));
-                        leftForeArmRef.current.quaternion.copy(leftForeArmRef.current.userData.baseQuat.clone().multiply(lfaDelta));
-                    }
-                    // Brazo Derecho
-                    if (rightArmRef.current && rightArmRef.current.userData.baseQuat) {
-                        const raDelta = new THREE.Quaternion().setFromEuler(new THREE.Euler(raP, raY, raR));
-                        rightArmRef.current.quaternion.copy(rightArmRef.current.userData.baseQuat.clone().multiply(raDelta));
-                    }
-                    // Antebrazo Derecho
-                    if (rightForeArmRef.current && rightForeArmRef.current.userData.baseQuat) {
-                        const rfaDelta = new THREE.Quaternion().setFromEuler(new THREE.Euler(rfaP, rfaY, rfaR));
-                        rightForeArmRef.current.quaternion.copy(rightForeArmRef.current.userData.baseQuat.clone().multiply(rfaDelta));
-                    }
+                // Ademanes conversacionales sutiles montados SOBRE la pose Idle actual (hacia adelante en PMX = X negativo)
+                const armFwdSign = isPMX ? -1 : 1;
+                const spLeftArmPitch = isSpeechActive ? Math.max(0, Math.sin(spPhase * 2.1)) * d2r(12) * speechEnergy * armFwdSign : 0;
+                const spRightArmPitch = isSpeechActive ? Math.max(0, -Math.sin(spPhase * 2.1)) * d2r(12) * speechEnergy * armFwdSign : 0;
+                const spLeftForeYaw = isSpeechActive ? Math.max(0, Math.sin(spPhase * 2.1)) * d2r(22) * speechEnergy : 0;
+                const spRightForeYaw = isSpeechActive ? Math.max(0, -Math.sin(spPhase * 2.1)) * d2r(-22) * speechEnergy : 0;
+                const spLeftForeRoll = isSpeechActive ? Math.max(0, Math.sin(spPhase * 2.1)) * d2r(-14) * speechEnergy : 0;
+                const spRightForeRoll = isSpeechActive ? Math.max(0, -Math.sin(spPhase * 2.1)) * d2r(14) * speechEnergy : 0;
+
+                const hasManagerExternal = animationManagerRef.current?.isPlayingExternal() ?? false;
+                if ((isPMX || !hasManagerExternal) && leftArmRef.current && rightArmRef.current) {
+                    const laDelta = new THREE.Quaternion().setFromEuler(new THREE.Euler(laP + spLeftArmPitch, laY, laR, 'XYZ'));
+                    const raDelta = new THREE.Quaternion().setFromEuler(new THREE.Euler(raP + spRightArmPitch, raY, raR, 'XYZ'));
+                    const lfaDelta = new THREE.Quaternion().setFromEuler(new THREE.Euler(lfaP, lfaY + spLeftForeYaw, lfaR + spLeftForeRoll, 'XYZ'));
+                    const rfaDelta = new THREE.Quaternion().setFromEuler(new THREE.Euler(rfaP, rfaY + spRightForeYaw, rfaR + spRightForeRoll, 'XYZ'));
+
+                    if (leftArmRef.current.userData.baseQuat) leftArmRef.current.quaternion.slerp(leftArmRef.current.userData.baseQuat.clone().multiply(laDelta), 0.09);
+                    if (rightArmRef.current.userData.baseQuat) rightArmRef.current.quaternion.slerp(rightArmRef.current.userData.baseQuat.clone().multiply(raDelta), 0.09);
+                    if (leftForeArmRef.current?.userData.baseQuat) leftForeArmRef.current.quaternion.slerp(leftForeArmRef.current.userData.baseQuat.clone().multiply(lfaDelta), 0.09);
+                    if (rightForeArmRef.current?.userData.baseQuat) rightForeArmRef.current.quaternion.slerp(rightForeArmRef.current.userData.baseQuat.clone().multiply(rfaDelta), 0.09);
                 }
 
-                // ── B4. GESTOS DE HABLA — 4 ESTILOS DISTINTOS CON BRAZOS VISIBLES ──
+                // ── B4. HABLA PRIORIZANDO IDLE + LIP-SYNC (sin competir con spine/hips ni hacer temblar hombros) ──
                 if (isSpeechActive) {
                     speechGesturePhaseRef.current += delta;
                     const ph = speechGesturePhaseRef.current;
                     const energy = Math.min(1, Math.max(lipSyncVolume * 2.5, isAiSpeaking ? 0.7 : 0));
-                    const gestStyle = Math.floor(ph / 8) % 4; // Cambia estilo cada 8s
 
-                    // Si cambia de estilo de habla y hay override asignado, dispararlo
-                    if (prevSpeechStyleRef.current !== gestStyle) {
-                        prevSpeechStyleRef.current = gestStyle;
-                        const SPEECH_SLOT_MAP: IdleSlotId[] = ['speech_explain', 'speech_emphasis', 'speech_seductive', 'speech_animated'];
-                        checkAndTriggerSlotOverride(SPEECH_SLOT_MAP[gestStyle], false);
-                    }
-
-                    // TORSO: lean-in conversacional notable
-                    if (spineRef.current && spineRef.current.userData.baseQuat) {
-                        const leanDelta = new THREE.Quaternion().setFromEuler(new THREE.Euler(
-                            d2r(7) * energy, Math.sin(ph * 2.0) * d2r(4) * energy, Math.cos(ph * 1.4) * d2r(2) * energy));
-                        spineRef.current.quaternion.slerp(spineRef.current.userData.baseQuat.clone().multiply(leanDelta), 0.1);
-                    }
-                    // CADERAS: ritmo sutil al hablar
-                    if (hipsRef.current && hipsRef.current.userData.baseQuat) {
-                        const hRhyDelta = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, Math.sin(ph * 1.2) * d2r(2.5) * energy, 0));
-                        hipsRef.current.quaternion.slerp(hipsRef.current.userData.baseQuat.clone().multiply(hRhyDelta), 0.08);
-                    }
-
-                    if (gestStyle === 0) {
-                        // "Explicar" — brazo izq sube y gesticula
-                        const sweep = Math.sin(ph * 1.5) * d2r(20) * energy;
-                        if (leftArmRef.current?.userData.baseQuat)
-                            leftArmRef.current.quaternion.slerp(leftArmRef.current.userData.baseQuat.clone().multiply(
-                                new THREE.Quaternion().setFromEuler(new THREE.Euler(d2r(25) + sweep, 0, d2r(-10)))), 0.1);
-                        if (leftForeArmRef.current?.userData.baseQuat)
-                            leftForeArmRef.current.quaternion.slerp(leftForeArmRef.current.userData.baseQuat.clone().multiply(
-                                new THREE.Quaternion().setFromEuler(new THREE.Euler(Math.sin(ph * 1.8) * d2r(15) * energy + d2r(20), 0, 0))), 0.1);
-                        if (rightArmRef.current?.userData.baseQuat)
-                            rightArmRef.current.quaternion.slerp(rightArmRef.current.userData.baseQuat.clone().multiply(
-                                new THREE.Quaternion().setFromEuler(new THREE.Euler(d2r(8), 0, d2r(-5)))), 0.07);
-                        if (rightForeArmRef.current?.userData.baseQuat)
-                            rightForeArmRef.current.quaternion.slerp(rightForeArmRef.current.userData.baseQuat.clone().multiply(
-                                new THREE.Quaternion().setFromEuler(new THREE.Euler(d2r(15), 0, 0))), 0.07);
-                    } else if (gestStyle === 1) {
-                        // "Énfasis" — ambos brazos se abren
-                        const sp = (Math.sin(ph * 1.3) * 0.5 + 0.5) * energy;
-                        if (leftArmRef.current?.userData.baseQuat)
-                            leftArmRef.current.quaternion.slerp(leftArmRef.current.userData.baseQuat.clone().multiply(
-                                new THREE.Quaternion().setFromEuler(new THREE.Euler(d2r(20 + sp * 15), 0, d2r(-8 - sp * 12)))), 0.1);
-                        if (rightArmRef.current?.userData.baseQuat)
-                            rightArmRef.current.quaternion.slerp(rightArmRef.current.userData.baseQuat.clone().multiply(
-                                new THREE.Quaternion().setFromEuler(new THREE.Euler(d2r(20 + sp * 15), 0, d2r(-8 - sp * 12)))), 0.1);
-                        if (leftForeArmRef.current?.userData.baseQuat)
-                            leftForeArmRef.current.quaternion.slerp(leftForeArmRef.current.userData.baseQuat.clone().multiply(
-                                new THREE.Quaternion().setFromEuler(new THREE.Euler(d2r(25), 0, d2r(5 * sp)))), 0.1);
-                        if (rightForeArmRef.current?.userData.baseQuat)
-                            rightForeArmRef.current.quaternion.slerp(rightForeArmRef.current.userData.baseQuat.clone().multiply(
-                                new THREE.Quaternion().setFromEuler(new THREE.Euler(d2r(25), 0, d2r(-5 * sp)))), 0.1);
-                    } else if (gestStyle === 2) {
-                        // "Seductora" — brazo der sube lentamente
-                        const sw = Math.sin(ph * 0.7) * energy;
-                        if (rightArmRef.current?.userData.baseQuat)
-                            rightArmRef.current.quaternion.slerp(rightArmRef.current.userData.baseQuat.clone().multiply(
-                                new THREE.Quaternion().setFromEuler(new THREE.Euler(d2r(30 + sw * 15), d2r(5), d2r(-12)))), 0.08);
-                        if (rightForeArmRef.current?.userData.baseQuat)
-                            rightForeArmRef.current.quaternion.slerp(rightForeArmRef.current.userData.baseQuat.clone().multiply(
-                                new THREE.Quaternion().setFromEuler(new THREE.Euler(d2r(40 + sw * 10), 0, 0))), 0.08);
-                        if (leftArmRef.current?.userData.baseQuat)
-                            leftArmRef.current.quaternion.slerp(leftArmRef.current.userData.baseQuat.clone().multiply(
-                                new THREE.Quaternion().setFromEuler(new THREE.Euler(d2r(10), 0, d2r(-4)))), 0.06);
-                        if (leftForeArmRef.current?.userData.baseQuat)
-                            leftForeArmRef.current.quaternion.slerp(leftForeArmRef.current.userData.baseQuat.clone().multiply(
-                                new THREE.Quaternion().setFromEuler(new THREE.Euler(d2r(20), 0, 0))), 0.06);
-                    } else {
-                        // "Animada" — ambos brazos gestualizan rápido alternado
-                        const aL = Math.sin(ph * 2.2) * energy;
-                        const aR = Math.cos(ph * 2.0) * energy;
-                        if (leftArmRef.current?.userData.baseQuat)
-                            leftArmRef.current.quaternion.slerp(leftArmRef.current.userData.baseQuat.clone().multiply(
-                                new THREE.Quaternion().setFromEuler(new THREE.Euler(d2r(15 + aL * 20), 0, d2r(-6 - aL * 8)))), 0.14);
-                        if (leftForeArmRef.current?.userData.baseQuat)
-                            leftForeArmRef.current.quaternion.slerp(leftForeArmRef.current.userData.baseQuat.clone().multiply(
-                                new THREE.Quaternion().setFromEuler(new THREE.Euler(d2r(20 + aL * 15), 0, 0))), 0.14);
-                        if (rightArmRef.current?.userData.baseQuat)
-                            rightArmRef.current.quaternion.slerp(rightArmRef.current.userData.baseQuat.clone().multiply(
-                                new THREE.Quaternion().setFromEuler(new THREE.Euler(d2r(15 + aR * 20), 0, d2r(-6 - aR * 8)))), 0.14);
-                        if (rightForeArmRef.current?.userData.baseQuat)
-                            rightForeArmRef.current.quaternion.slerp(rightForeArmRef.current.userData.baseQuat.clone().multiply(
-                                new THREE.Quaternion().setFromEuler(new THREE.Euler(d2r(20 + aR * 15), 0, 0))), 0.14);
-                    }
-
-                    // CABEZA: micro-nods al hablar (solo si IK no activo)
-                    if (headBoneRef.current?.userData.baseQuat && !ikControllerRef.current?.isInitialized()) {
-                        const nodDelta = new THREE.Quaternion().setFromEuler(new THREE.Euler(
-                            Math.sin(ph * 2.5) * d2r(4) * energy, Math.cos(ph * 1.6) * d2r(3) * energy, 0));
-                        headBoneRef.current.quaternion.slerp(headBoneRef.current.userData.baseQuat.clone().multiply(nodDelta), 0.09);
+                    // CABEZA: micro-nods naturales sincronizados con el habla (sin tocar spine/hips/brazos)
+                    if (headBoneRef.current?.userData.baseQuat) {
+                        const nodAngle = Math.sin(ph * 2.8) * d2r(3.0) * energy;
+                        const tiltAngle = Math.cos(ph * 1.4) * d2r(2.0) * energy;
+                        const yawAngle = Math.sin(ph * 1.8) * d2r(1.5) * energy;
+                        const speechHeadQuat = new THREE.Quaternion().setFromEuler(new THREE.Euler(nodAngle, yawAngle, tiltAngle));
+                        headBoneRef.current.quaternion.slerp(headBoneRef.current.quaternion.clone().multiply(speechHeadQuat), 0.08);
                     }
                 } else {
                     speechGesturePhaseRef.current *= 0.94;
@@ -4238,7 +4462,7 @@ function AvatarModelInner({
         }
 
         // --- 2. CONTROL "MODO HOT" Y GESTOS FACIALES VOLUNTARIOS (Ojos, Boca, Lengua) ---
-        let currentTongueTarget = isHotMode ? 0.6 : 0;
+        let currentTongueTarget = 0;
 
         if (activeFacialActionRef.current) {
             const act = activeFacialActionRef.current;
@@ -4251,36 +4475,100 @@ function AvatarModelInner({
                 const dict = mesh.morphTargetDictionary;
                 const infl = mesh.morphTargetInfluences;
 
-                const applyMorphKeys = (keys: string[], val: number) => {
-                    keys.forEach(k => {
-                        const foundKey = Object.keys(dict).find(dk => dk.toLowerCase().includes(k.toLowerCase()));
+                const applyMorphKeys = (keys: string[], val: number, singleMatchOnly: boolean = false) => {
+                    const dictKeys = Object.keys(dict);
+                    const clampedVal = THREE.MathUtils.clamp(val, 0, 1);
+                    for (const k of keys) {
+                        const kl = k.toLowerCase();
+                        // Priorizar coincidencia exacta para evitar apilar morphs parecidos (ej. 'あ' + 'ワ')
+                        const foundKey =
+                            dictKeys.find(dk => dk.toLowerCase() === kl) ??
+                            dictKeys.find(dk => dk.toLowerCase().includes(kl));
                         if (foundKey !== undefined) {
                             const idx = dict[foundKey];
-                            infl[idx] = THREE.MathUtils.lerp(infl[idx], val, 0.25);
+                            infl[idx] = THREE.MathUtils.clamp(THREE.MathUtils.lerp(infl[idx], clampedVal, 0.25), 0, 1);
+                            if (singleMatchOnly) return;
                         }
-                    });
+                    }
                 };
 
                 if (act.action.includes('wink_left') || act.action === 'wink_l') {
-                    applyMorphKeys(['eyeblink_l', 'blink_l', 'fcl_eye_close_l', 'vrc.blink_left'], intensity);
+                    applyMorphKeys(['eyeblink_l', 'blink_l', 'fcl_eye_close_l', 'vrc.blink_left', 'ウィンク', 'ウインク', 'ウィンク２'], intensity);
                 } else if (act.action.includes('wink_right') || act.action === 'wink_r' || act.action === 'wink') {
-                    applyMorphKeys(['eyeblink_r', 'blink_r', 'fcl_eye_close_r', 'vrc.blink_right'], intensity);
+                    applyMorphKeys(['eyeblink_r', 'blink_r', 'fcl_eye_close_r', 'vrc.blink_right', 'ウィンク右', 'ウインク右'], intensity);
                 } else if (act.action.includes('close_eyes') || act.action.includes('cerrar_ojos')) {
-                    applyMorphKeys(['eyeblink', 'blink', 'fcl_eye_close', 'vrc.blink'], intensity);
+                    applyMorphKeys(['eyeblink', 'blink', 'fcl_eye_close', 'vrc.blink', 'まばたき', '瞳閉じ'], intensity);
                 } else if (act.action.includes('tongue') || act.action.includes('lengua')) {
                     currentTongueTarget = intensity * 0.95;
-                    applyMorphKeys(['tongue', 'fcl_mth_tongue', 'tongueout', 'tongue_out'], intensity * 0.95);
+                    applyMorphKeys(['mouthopen', 'fcl_mth_a', 'viseme_aa', 'あ', 'ワ', 'わ'], intensity * 0.95);
+                    applyMorphKeys(['tongue', 'fcl_mth_tongue', 'tongueout', 'tongue_out', '舌', '吐舌', '伸舌', '舌头', 'あっかんべー', 'べろ', 'ベロ', 'べー', 'ペロ', 'pero'], intensity * 0.95);
+                    if (!(window as any).__tongueDiagLogged) {
+                        (window as any).__tongueDiagLogged = true;
+                        const foundMorphs: string[] = [];
+                        const foundBones: string[] = [];
+                        for (const skMesh of cachedSkinnedMeshesRef.current) {
+                            if (skMesh?.morphTargetDictionary) {
+                                foundMorphs.push(...Object.keys(skMesh.morphTargetDictionary).filter(k => /tongue|舌|べ|あ|口|mouth/i.test(k)));
+                            }
+                            if (skMesh?.skeleton?.bones) {
+                                foundBones.push(...skMesh.skeleton.bones.map(b => b.name).filter(n => /tongue|舌|jaw|顎|mouth|口/i.test(n)));
+                            }
+                        }
+                        console.log('👅 [TongueDiag] Morphs encontrados:', foundMorphs, '| Huesos encontrados:', foundBones);
+                    }
+                    // Fallback para modelos sin morph de lengua: mover huesos de lengua en todas las mallas Skinned
+                    for (const skMesh of cachedSkinnedMeshesRef.current) {
+                        if (!skMesh?.skeleton?.bones) continue;
+                        const tongueBones = skMesh.skeleton.bones.filter(b => /tongue|舌/i.test(b.name));
+                        tongueBones.forEach((b, idx) => {
+                            if (b.userData._origZ === undefined) b.userData._origZ = b.position.z;
+                            b.position.z = b.userData._origZ + (0.18 + idx * 0.05) * intensity;
+                        });
+                    }
                 } else if (act.action.includes('smile') || act.action.includes('sonre')) {
-                    applyMorphKeys(['smile', 'joy', 'fcl_mth_joy', 'fcl_all_joy'], intensity * 0.85);
+                    applyMorphKeys(['smile', 'joy', 'fcl_mth_joy', 'fcl_all_joy', '笑い', 'にこり', '口角上げ'], intensity * 0.85);
                 } else if (act.action.includes('pout') || act.action.includes('puchero')) {
-                    applyMorphKeys(['frown', 'sorrow', 'fcl_mth_sorrow', 'pout'], intensity * 0.75);
+                    applyMorphKeys(['frown', 'sorrow', 'fcl_mth_sorrow', 'pout', '口角下げ', '困り'], intensity * 0.75);
                 } else if (act.action.includes('kiss') || act.action.includes('beso')) {
-                    applyMorphKeys(['mouthpucker', 'fcl_mth_u', 'viseme_u', 'kiss'], intensity * 0.9);
+                    applyMorphKeys(['mouthpucker', 'fcl_mth_u', 'viseme_u', 'kiss', 'う', 'キス'], intensity * 0.9);
                 } else if (act.action.includes('open_mouth') || act.action.includes('abrir_boca')) {
-                    applyMorphKeys(['mouthopen', 'fcl_mth_a', 'viseme_aa'], intensity * 0.7);
+                    // Usar un solo morph de apertura y limitar a 0.42 para evitar deformación/boca exagerada
+                    applyMorphKeys(['mouthopen', 'fcl_mth_a', 'viseme_aa', 'あ', 'ワ', 'わ'], intensity * 0.42, true);
                 } else if (act.action.includes('ahegao')) {
-                    currentTongueTarget = intensity * 0.95;
-                    applyMorphKeys(['ahegao', 'roll', 'tongue', 'fcl_mth_tongue'], intensity * 0.9);
+                    currentTongueTarget = intensity * 1.0;
+                    applyMorphKeys(['mouthopen', 'fcl_mth_a', 'viseme_aa', 'あ', 'ワ', 'わ'], intensity * 0.95);
+                    applyMorphKeys(['ahegao', 'roll', 'tongue', 'fcl_mth_tongue', '舌'], intensity * 0.95);
+                    applyMorphKeys(['blush', '赤面', '照れ', 'cheek'], intensity * 0.95);
+                    // Ojos turnios (bizcos hacia adentro y ligeramente arriba)
+                    for (const skMesh of cachedSkinnedMeshesRef.current) {
+                        if (!skMesh?.skeleton?.bones) continue;
+                        const leftEye = skMesh.skeleton.bones.find(b => b.name === '左目' || /lefteye|eye_l/i.test(b.name));
+                        const rightEye = skMesh.skeleton.bones.find(b => b.name === '右目' || /righteye|eye_r/i.test(b.name));
+                        if (leftEye) {
+                            leftEye.rotation.y = THREE.MathUtils.lerp(leftEye.rotation.y, -0.24 * intensity, 0.25);
+                            leftEye.rotation.x = THREE.MathUtils.lerp(leftEye.rotation.x, -0.14 * intensity, 0.25);
+                        }
+                        if (rightEye) {
+                            rightEye.rotation.y = THREE.MathUtils.lerp(rightEye.rotation.y, 0.24 * intensity, 0.25);
+                            rightEye.rotation.x = THREE.MathUtils.lerp(rightEye.rotation.x, -0.14 * intensity, 0.25);
+                        }
+                    }
+                } else if (act.action.includes('blush') || act.action.includes('sonrojar') || act.action.includes('shy') || act.action.includes('flirt')) {
+                    applyMorphKeys(['blush', '赤面', '照れ', 'cheek', 'fcl_all_shy', 'fcl_mth_shy'], intensity * 0.95);
+                }
+                // ── Movimientos conscientes de cejas y ojos (PMX / MMD + VRM) ──────
+                else if (act.action === 'brow_raise_left') {
+                    applyMorphKeys(['browouterup_l', 'brow_l', 'browsup_l', 'fcl_brow_up_l', '上眉_l', '左眉上', '眉上_l', '上_l', '上', '困り_l', '困り'], intensity * 0.9);
+                } else if (act.action === 'brow_raise_right') {
+                    applyMorphKeys(['browouterup_r', 'brow_r', 'browsup_r', 'fcl_brow_up_r', '上眉_r', '右眉上', '眉上_r', '上_r', '上', '困り_r', '困り'], intensity * 0.9);
+                } else if (act.action === 'brow_raise') {
+                    applyMorphKeys(['browsup', 'brow_up', 'fcl_brow_up', 'browouterup', 'browsouterup', '眉上', '上', '困り', '驚き'], intensity * 0.85);
+                } else if (act.action === 'brow_frown') {
+                    applyMorphKeys(['browsdown', 'brow_down', 'fcl_brow_sorrow', 'browsdownleft', 'browdownleft', '眉下', '下', '怒り', '真面目'], intensity * 0.75);
+                } else if (act.action === 'squint') {
+                    applyMorphKeys(['eyessquint', 'fcl_eye_joy', 'eyes_squint', 'squint', '笑い目', 'じと目', 'ジト目', 'なごみ'], intensity * 0.6);
+                } else if (act.action === 'eyes_wide') {
+                    applyMorphKeys(['eyesopen', 'fcl_eye_surprised', 'eyeswideopen', 'eyes_open', 'びっくり目', 'びっくり', '見開き', '瞳大'], intensity * 0.65);
                 }
             });
 
@@ -4289,10 +4577,118 @@ function AvatarModelInner({
             }
         }
 
-        if (tongueMeshRef.current && tongueRef.current !== null) {
+        if (customTongueSceneRef.current && headBoneRef.current) {
+            const ws = new THREE.Vector3();
+            headBoneRef.current.getWorldScale(ws);
+            const inv = ws.x > 0.001 ? 1 / ws.x : 1;
+            if (customTongueSceneRef.current.parent !== headBoneRef.current) {
+                headBoneRef.current.add(customTongueSceneRef.current);
+            }
+            if (currentTongueTarget > 0.05) {
+                const baseNorm = customTongueSceneRef.current.userData._baseNormScale || 0.08;
+                const s = baseNorm * inv * (0.85 + currentTongueTarget * 0.45);
+                const isAhegao = activeFacialActionRef.current?.action?.includes('ahegao');
+                const tp = tonguePhysicsRef.current;
+                const headWp = new THREE.Vector3();
+                headBoneRef.current.getWorldPosition(headWp);
+                let accX = 0;
+                let accZ = 0;
+                if (tp.hasPrev) {
+                    const dtSafe = Math.max(delta, 0.008);
+                    const vx = (headWp.x - tp.prevHeadPos.x) / dtSafe;
+                    const vy = (headWp.y - tp.prevHeadPos.y) / dtSafe;
+                    accZ = -vx * 2.2;
+                    accX = -vy * 2.2;
+                }
+                tp.prevHeadPos.copy(headWp);
+                tp.hasPrev = true;
+
+                const t = state.clock.elapsedTime;
+                // Gravedad + peso: raíz sale recta de la boca y los huesos internos curvan la punta hacia abajo
+                const targetRotX = (isAhegao ? 0.35 : 0.20) + Math.sin(t * 3.1) * (isAhegao ? 0.04 : 0.06);
+                const targetRotZ = Math.sin(t * 4.3) * (isAhegao ? 0.04 : 0.08);
+                const stiffness = 55;
+                const damping = 7.0;
+                tp.velX += ((targetRotX - tp.rotX) * stiffness - tp.velX * damping + accX) * Math.min(delta, 0.05);
+                tp.velZ += ((targetRotZ - tp.rotZ) * stiffness - tp.velZ * damping + accZ) * Math.min(delta, 0.05);
+                tp.rotX += tp.velX * Math.min(delta, 0.05);
+                tp.rotZ += tp.velZ * Math.min(delta, 0.05);
+
+                customTongueSceneRef.current.visible = true;
+                customTongueSceneRef.current.position.set(
+                    0,
+                    (0.012 - currentTongueTarget * (isAhegao ? 0.01 : 0.006)) * inv,
+                    (0.135 + currentTongueTarget * 0.04) * inv
+                );
+                customTongueSceneRef.current.rotation.set(tp.rotX, 0, tp.rotZ);
+                customTongueSceneRef.current.scale.set(s, s, s * (1.05 + currentTongueTarget * 0.95));
+
+                // Curvar los huesos internos de la lengua PMX para simular caída real por peso
+                customTongueSceneRef.current.traverse((obj: any) => {
+                    if (obj.isSkinnedMesh && obj.skeleton?.bones?.length) {
+                        const bones = obj.skeleton.bones;
+                        const bendPerBone = (isAhegao ? 0.22 : 0.14) + tp.velX * 0.015;
+                        bones.forEach((b: THREE.Bone, idx: number) => {
+                            if (idx === 0) return; // raíz fija
+                            b.rotation.x = THREE.MathUtils.lerp(b.rotation.x, bendPerBone, 0.25);
+                            b.rotation.z = THREE.MathUtils.lerp(b.rotation.z, tp.rotZ * 0.25, 0.25);
+                        });
+                    }
+                });
+
+                // Ojos turnios (bizcos) en modo ahegao: aplicar al final del frame para que no los sobreescriba el eye-tracking
+                if (isAhegao) {
+                    for (const skMesh of cachedSkinnedMeshesRef.current) {
+                        if (!skMesh?.skeleton?.bones) continue;
+                        const leftEye = skMesh.skeleton.bones.find(b => b.name === '左目' || /lefteye|eye_l/i.test(b.name));
+                        const rightEye = skMesh.skeleton.bones.find(b => b.name === '右目' || /righteye|eye_r/i.test(b.name));
+                        if (leftEye) {
+                            leftEye.rotation.y = THREE.MathUtils.lerp(leftEye.rotation.y, -0.26, 0.35);
+                            leftEye.rotation.x = THREE.MathUtils.lerp(leftEye.rotation.x, -0.16, 0.35);
+                        }
+                        if (rightEye) {
+                            rightEye.rotation.y = THREE.MathUtils.lerp(rightEye.rotation.y, 0.26, 0.35);
+                            rightEye.rotation.x = THREE.MathUtils.lerp(rightEye.rotation.x, -0.16, 0.35);
+                        }
+                    }
+                }
+                if (!(window as any).__tongueFrameLogged) {
+                    (window as any).__tongueFrameLogged = true;
+                    const wp = new THREE.Vector3();
+                    customTongueSceneRef.current.getWorldPosition(wp);
+                    console.log('👅 [TongueDebug]', { bone: headBoneRef.current.name, inv, baseNorm, s, worldPos: wp.toArray().map(v => +v.toFixed(3)) });
+                }
+            } else {
+                customTongueSceneRef.current.visible = false;
+            }
+        } else if (tongueMeshRef.current && tongueRef.current !== null) {
             const current = tongueMeshRef.current.morphTargetInfluences![tongueRef.current];
             tongueMeshRef.current.morphTargetInfluences![tongueRef.current] =
                 THREE.MathUtils.lerp(current, currentTongueTarget, delta * 8);
+        } else if (headBoneRef.current) {
+            // Lengua procedural de respaldo
+            const ws = new THREE.Vector3();
+            headBoneRef.current.getWorldScale(ws);
+            const inv = ws.x > 0.001 ? 1 / ws.x : 1;
+
+            if (currentTongueTarget > 0.05) {
+                if (!proceduralTongueRef.current) {
+                    const geo = new THREE.SphereGeometry(0.018, 12, 12);
+                    const mat = new THREE.MeshBasicMaterial({ color: '#ff4d79' });
+                    const mesh = new THREE.Mesh(geo, mat);
+                    mesh.name = 'ProceduralTongue';
+                    headBoneRef.current.add(mesh);
+                    proceduralTongueRef.current = mesh;
+                    console.log('👅 [ProceduralTongue] Creada en hueso:', headBoneRef.current.name, 'worldScale:', ws.x.toFixed(4), 'inv:', inv.toFixed(2));
+                }
+                const tMesh = proceduralTongueRef.current;
+                tMesh.visible = true;
+                tMesh.position.set(0, 0.045 * inv, 0.095 * inv);
+                tMesh.rotation.set(0.25, 0, 0);
+                tMesh.scale.set(1.1 * inv, 0.45 * inv, (0.6 + currentTongueTarget * 1.8) * inv);
+            } else if (proceduralTongueRef.current) {
+                proceduralTongueRef.current.visible = false;
+            }
         }
 
         // --- 3. PARPADEO BIOLÓGICO CON CURVA ASIMÉTRICA Y ADAPTACIÓN EMOCIONAL ---
@@ -4446,8 +4842,9 @@ function AvatarModelInner({
             }
             lipSyncRef.current.update(delta, isAiSpeaking);
             const lsState = lipSyncRef.current.getState();
+            const isHoldingTongue = /tongue|lengua|ahegao/i.test(activeFacialActionRef.current?.action || '');
             currentViseme = lsState.currentViseme;
-            mouthIntensity = lsState.intensity;
+            mouthIntensity = isHoldingTongue ? 0 : lsState.intensity;
         }
 
         // Si el AI está hablando pero no hay audio analizado, usar ciclo procedimental de visemas (incluyendo cierres bilabiales)
@@ -4493,8 +4890,8 @@ function AvatarModelInner({
             if (stickerVeinRef.current) stickerVeinRef.current.visible = emotion === 'angry';
             if (stickerDropRef.current) stickerDropRef.current.visible = emotion === 'sad' || emotion === 'confused';
 
-            // Actualizar morphs faciales (ojos, cejas, boca base) SOLO si no hay una animación facial externa activa
-            if (!hasActiveExternalMorphs) {
+            // Actualizar morphs faciales (ojos, cejas, boca base) SOLO si no hay una animación facial externa activa NI un gesto consciente en curso
+            if (!hasActiveExternalMorphs && !activeFacialActionRef.current) {
                 updateFacialExpression(morphTargetMeshes, emotion, isAiSpeaking);
             }
 
@@ -4522,18 +4919,28 @@ function AvatarModelInner({
         }
 
         if (morphTargetMeshes.length > 0 && !hasActiveExternalMorphs) {
+            // Aplicar Parpadeo ultra-rápido sin búsquedas en bucle
+            for (let i = 0; i < cachedBlinkLeftIndicesRef.current.length; i++) {
+                const item = cachedBlinkLeftIndicesRef.current[i];
+                const infl = item.mesh.morphTargetInfluences;
+                if (infl) {
+                    for (let j = 0; j < item.indices.length; j++) {
+                        infl[item.indices[j]] = blinkValue;
+                    }
+                }
+            }
+            for (let i = 0; i < cachedBlinkRightIndicesRef.current.length; i++) {
+                const item = cachedBlinkRightIndicesRef.current[i];
+                const infl = item.mesh.morphTargetInfluences;
+                if (infl) {
+                    for (let j = 0; j < item.indices.length; j++) {
+                        infl[item.indices[j]] = blinkValue;
+                    }
+                }
+            }
+
             morphTargetMeshes.forEach(mesh => {
                 if (!mesh.morphTargetDictionary || !mesh.morphTargetInfluences) return;
-
-                // Aplicar Parpadeo (Busca nombres comunes de Blink en inglés y japonés PMX)
-                ['eyeBlinkLeft', 'blink_L', 'Fcl_EYE_Close_L', 'Blink', 'まばたき', 'ウィンク', 'ウインク'].forEach(key => {
-                    const idx = mesh.morphTargetDictionary![key];
-                    if (idx !== undefined) mesh.morphTargetInfluences![idx] = blinkValue;
-                });
-                ['eyeBlinkRight', 'blink_R', 'Fcl_EYE_Close_R', 'まばたき', 'ウィンク右', 'ウインク右'].forEach(key => {
-                    const idx = mesh.morphTargetDictionary![key];
-                    if (idx !== undefined) mesh.morphTargetInfluences![idx] = blinkValue;
-                });
 
                 // Aplicar LipSync
                 if (isAiSpeaking) {
@@ -4555,18 +4962,19 @@ function AvatarModelInner({
                     const isClosureViseme = currentViseme === 'M' || currentViseme === 'P' || currentViseme === 'B' || currentViseme === 'neutral';
 
                     // Resetear los otros morphs de visemas que no estén activos
-                    Object.entries(mappings).forEach(([vowel, key]) => {
+                    for (const vowel in mappings) {
                         if (vowel !== currentViseme) {
+                            const key = mappings[vowel];
                             const inactiveIdx = visemeMap[key];
                             if (inactiveIdx !== undefined) {
-                                mesh.morphTargetInfluences![inactiveIdx] = THREE.MathUtils.lerp(
-                                    mesh.morphTargetInfluences![inactiveIdx],
+                                mesh.morphTargetInfluences[inactiveIdx] = THREE.MathUtils.lerp(
+                                    mesh.morphTargetInfluences[inactiveIdx],
                                     0,
                                     0.25
                                 );
                             }
                         }
-                    });
+                    }
 
                     const activeIdx = activeTargetKey ? visemeMap[activeTargetKey] : undefined;
                     const mouthIntensityVal = autoMouthOpen * 0.9;
@@ -4579,48 +4987,51 @@ function AvatarModelInner({
                             0.3
                         );
                     } else if (!isClosureViseme) {
-                        // Fallback a cualquier morph "open" SOLO si NO es un visema de cierre
-                        Object.keys(mesh.morphTargetDictionary!).forEach(k => {
-                            const kl = k.toLowerCase();
-                            if (kl.includes('open') || kl.includes('aa') || kl === 'あ' || kl === 'ワ' || kl === 'わ') {
-                                const idx = mesh.morphTargetDictionary![k];
-                                mesh.morphTargetInfluences![idx] = THREE.MathUtils.lerp(
-                                    mesh.morphTargetInfluences![idx],
-                                    clampedIntensity,
-                                    0.3
-                                );
+                        // Fallback optimizado usando índices cacheados (0 Object.keys, 0 strings por frame)
+                        for (let mi = 0; mi < cachedMouthOpenIndicesRef.current.length; mi++) {
+                            const item = cachedMouthOpenIndicesRef.current[mi];
+                            if (item.mesh === mesh) {
+                                for (let ij = 0; ij < item.indices.length; ij++) {
+                                    const idx = item.indices[ij];
+                                    mesh.morphTargetInfluences[idx] = THREE.MathUtils.lerp(
+                                        mesh.morphTargetInfluences[idx],
+                                        clampedIntensity,
+                                        0.3
+                                    );
+                                }
                             }
-                        });
+                        }
                     }
                 } else {
                     // Cerrar boca suavemente - resetear todos los morphs de visemas
                     const visemeKeys = ['viseme_aa', 'viseme_E', 'viseme_I', 'viseme_O', 'viseme_U', 'viseme_PP', 'viseme_FF', 'viseme_TH'];
-                    visemeKeys.forEach(key => {
-                        const idx = visemeMap[key];
+                    for (let vi = 0; vi < visemeKeys.length; vi++) {
+                        const idx = visemeMap[visemeKeys[vi]];
                         if (idx !== undefined) {
-                            mesh.morphTargetInfluences![idx] = THREE.MathUtils.lerp(
-                                mesh.morphTargetInfluences![idx],
+                            mesh.morphTargetInfluences[idx] = THREE.MathUtils.lerp(
+                                mesh.morphTargetInfluences[idx],
                                 0,
                                 0.2
                             );
                         }
-                    });
+                    }
 
-                    // También resetear cualquier otro morph de boca que pueda estar activo
-                    Object.keys(mesh.morphTargetDictionary!).forEach(k => {
-                        const kl = k.toLowerCase();
-                        if (kl.includes('open') || kl.includes('aa') || kl === 'あ' || kl === 'ワ' || kl === 'わ' ||
-                            (kl.includes('mouth') && !kl.includes('smile') && !kl.includes('frown'))) {
-                            const idx = mesh.morphTargetDictionary![k];
-                            if (idx !== undefined && mesh.morphTargetInfluences![idx] > 0.01) {
-                                mesh.morphTargetInfluences![idx] = THREE.MathUtils.lerp(
-                                    mesh.morphTargetInfluences![idx],
-                                    0,
-                                    0.15
-                                );
+                    // Resetear boca usando array de índices pre-cacheado (0 Object.keys, 0 strings por frame)
+                    for (let mi = 0; mi < cachedMouthAllIndicesRef.current.length; mi++) {
+                        const item = cachedMouthAllIndicesRef.current[mi];
+                        if (item.mesh === mesh) {
+                            for (let ij = 0; ij < item.indices.length; ij++) {
+                                const idx = item.indices[ij];
+                                if (mesh.morphTargetInfluences[idx] > 0.01) {
+                                    mesh.morphTargetInfluences[idx] = THREE.MathUtils.lerp(
+                                        mesh.morphTargetInfluences[idx],
+                                        0,
+                                        0.15
+                                    );
+                                }
                             }
                         }
-                    });
+                    }
                 }
             });
         }
@@ -4635,32 +5046,116 @@ function AvatarModelInner({
             interactionLayerRef.current.updatePhysics(delta);
         }
 
+        // 6.5 LIVE MOCAP EN TIEMPO REAL (Cámara / Video / Preview del Creador de Animaciones)
+        if (creatorQuietModeRef.current && !liveMocapPoseRef.current) {
+            // Mantener al personaje completamente quieto en postura base mientras se usa el Creador
+            const quietBones: (THREE.Object3D | null)[] = [
+                hipsRef.current, spineRef.current, headBoneRef.current,
+                leftArmRef.current, leftForeArmRef.current, rightArmRef.current, rightForeArmRef.current,
+                leftLegRef.current, leftShineRef.current, rightLegRef.current, rightShineRef.current,
+            ];
+            for (const b of quietBones) {
+                if (b && b.userData.baseQuat) {
+                    b.quaternion.slerp(b.userData.baseQuat, 0.25);
+                }
+            }
+        }
+        if (liveMocapPoseRef.current) {
+            const mp = liveMocapPoseRef.current;
+            const applyMocapBone = (bone: THREE.Object3D | null, ang: { x: number; y: number; z: number } | undefined, alpha = 0.35) => {
+                if (!bone || !ang) return;
+                const baseQ: THREE.Quaternion = bone.userData.baseQuat || new THREE.Quaternion();
+                const deltaQ = new THREE.Quaternion().setFromEuler(new THREE.Euler(ang.x, ang.y, ang.z, 'XYZ'));
+                const targetQ = baseQ.clone().multiply(deltaQ);
+                bone.quaternion.slerp(targetQ, alpha);
+            };
+            const findBoneFallback = (primary: THREE.Object3D | null, mmdNames: string[]): THREE.Object3D | null => {
+                if (primary) return primary;
+                if (!modelRef.current) return null;
+                for (const n of mmdNames) {
+                    const found = modelRef.current.getObjectByName(n);
+                    if (found) return found;
+                }
+                return null;
+            };
+            applyMocapBone(findBoneFallback(spineRef.current, ['上半身', '上半身2']), mp.upperBody, 0.35);
+            applyMocapBone(findBoneFallback(headBoneRef.current, ['頭']), mp.head, 0.42);
+            applyMocapBone(findBoneFallback(leftArmRef.current, ['左腕']), mp.leftArm, 0.4);
+            applyMocapBone(findBoneFallback(leftForeArmRef.current, ['左ひじ']), mp.leftElbow, 0.42);
+            applyMocapBone(findBoneFallback(rightArmRef.current, ['右腕']), mp.rightArm, 0.4);
+            applyMocapBone(findBoneFallback(rightForeArmRef.current, ['右ひじ']), mp.rightElbow, 0.42);
+            applyMocapBone(findBoneFallback(leftLegRef.current, ['左足']), mp.leftLeg, 0.35);
+            applyMocapBone(findBoneFallback(leftShineRef.current, ['左ひざ']), mp.leftKnee, 0.35);
+            applyMocapBone(findBoneFallback(rightLegRef.current, ['右足']), mp.rightLeg, 0.35);
+            applyMocapBone(findBoneFallback(rightShineRef.current, ['右ひざ']), mp.rightKnee, 0.35);
+
+            // CRÍTICO para modelos PMX con D-bones/Grants: propagar rotaciones a los huesos de deformación y GPU skeleton
+            if (modelRef.current) {
+                modelRef.current.updateMatrixWorld(true);
+                if (isPMX && ikSolverRef.current?.update) {
+                    ikSolverRef.current.update(false, true);
+                }
+                for (let i = 0; i < cachedSkinnedMeshesRef.current.length; i++) {
+                    cachedSkinnedMeshesRef.current[i].skeleton?.update();
+                }
+            }
+
+            // Expresiones faciales (boca y parpadeo) en tiempo real
+            if (morphMeshesRef.current.length > 0) {
+                for (const m of morphMeshesRef.current) {
+                    const dict = m.morphTargetDictionary;
+                    const inf = m.morphTargetInfluences;
+                    if (!dict || !inf) continue;
+                    const mouthIdx = dict['あ'] ?? dict['aa'] ?? dict['A'] ?? dict['mouthOpen'];
+                    if (mouthIdx !== undefined && typeof mp.mouthOpen === 'number') {
+                        inf[mouthIdx] = THREE.MathUtils.lerp(inf[mouthIdx], mp.mouthOpen, 0.45);
+                    }
+                    const blinkIdx = dict['まばたき'] ?? dict['blink'] ?? dict['Blink'];
+                    if (blinkIdx !== undefined && typeof mp.blink === 'number') {
+                        inf[blinkIdx] = THREE.MathUtils.lerp(inf[blinkIdx], mp.blink, 0.45);
+                    }
+                }
+            }
+        }
+
         // 7. SINCRONIZACIÓN PERFECTA DE CABELLO/CARA (PEGADO AL HEADBONE)
-        // CRÍTICO: Se movió aquí al final para que la cabeza ya tenga su transform FINAL
-        // después de IK, Custom Poses, y Arrastre (InteractionLayer).
+        // CRÍTICO: Actualizar matrices mundiales antes de leer worldPos/worldToLocal para evitar
+        // que huesos de cara/ojos/pelo usen matrices obsoletas y estiren la malla.
+        if (modelRef.current && (headOrphansRef.current.length > 0 || armatureSyncMapRef.current.length > 0)) {
+            modelRef.current.updateMatrixWorld(true);
+        }
+
         if (headBoneRef.current && headOrphansRef.current.length > 0) {
             const head = headBoneRef.current;
             head.getWorldPosition(_scratchHeadWPos);
             head.getWorldQuaternion(_scratchHeadWQuat);
 
-            headOrphansRef.current.forEach(({ bone, offsetPos, offsetQuat }) => {
+            for (let i = 0; i < headOrphansRef.current.length; i++) {
+                const { bone, offsetPos, offsetQuat, originalPos } = headOrphansRef.current[i];
                 // Calcular posición y rotación mundial objetivo = headBone + offset (en espacio del head)
                 _scratchHeadTargetWPos.copy(offsetPos).applyQuaternion(_scratchHeadWQuat).add(_scratchHeadWPos);
                 _scratchHeadTargetWQuat.copy(_scratchHeadWQuat).multiply(offsetQuat);
 
-                // Convertir a espacio local del padre del hueso de cabello
+                // Convertir a espacio local del padre del hueso de cabello/rostro
                 if (bone.parent) {
-                    bone.position.copy(bone.parent.worldToLocal(_scratchHeadTargetWPos));
+                    const localTarget = bone.parent.worldToLocal(_scratchHeadTargetWPos.clone());
+                    if (Number.isFinite(localTarget.x) && Number.isFinite(localTarget.y) && Number.isFinite(localTarget.z)) {
+                        // Guard: evitar saltos extremos por escalas anómalas de jerarquía (causa de picos en la cara)
+                        if (!originalPos || localTarget.distanceTo(originalPos) < 5.0) {
+                            bone.position.copy(localTarget);
+                        }
+                    }
                     bone.parent.getWorldQuaternion(_scratchHeadParentWQuat);
                     bone.quaternion.copy(_scratchHeadParentWQuat.invert().multiply(_scratchHeadTargetWQuat));
-                } else {
+                } else if (Number.isFinite(_scratchHeadTargetWPos.x)) {
                     bone.position.copy(_scratchHeadTargetWPos);
                     bone.quaternion.copy(_scratchHeadTargetWQuat);
                 }
+                bone.updateMatrixWorld(true);
 
                 // Registrar la rotación base para JigglePhysics
-                bone.userData.ikBaseRotation = bone.quaternion.clone();
-            });
+                bone.userData.ikBaseRotation = bone.quaternion;
+            }
         }
 
         // Mantener escala natural cuando NO está en interacción o rebote dinámico
@@ -4672,23 +5167,9 @@ function AvatarModelInner({
         if (leftLegRef.current) leftLegRef.current.scale.set(1.0, 1.0, 1.0);
         if (rightLegRef.current) rightLegRef.current.scale.set(1.0, 1.0, 1.0);
 
-        // =========================================================================
-        // 🔧 ZONA DE AJUSTE MANUAL DE ROPA Y ACCESORIOS (Para ti)
-        // =========================================================================
-        const manualOffsets = {
-            pelvis: 0.0,    // Falda y caderas
-            spine: 0.0,     // Espalda baja y estómago
-            chest: 0.0,     // Pecho y corsé
-            breast: 0.0,    // Pechos (jiggle)
-            neck: 0.0,      // Collar y accesorios del cuello
-            head: 0.0,      // Brillo de ojos, pelo, sombreros
-            leg: 0.0,       // Piernas y botas (boots2)
-            arm: 0.0        // Brazos y guantes
-        };
-        // =========================================================================
-
         // --- GLOBAL ARMATURE SYNC (Position & Rotation Copy with Offsets - Zero GC Allocations) ---
-        armatureSyncMapRef.current.forEach(({ secondary, primary, offsetPos, offsetQuat }) => {
+        for (let i = 0; i < armatureSyncMapRef.current.length; i++) {
+            const { secondary, primary, offsetPos, offsetQuat, manualOffsetY } = armatureSyncMapRef.current[i];
             primary.getWorldPosition(_scratchSyncWPos);
             primary.getWorldQuaternion(_scratchSyncWQuat);
 
@@ -4696,41 +5177,30 @@ function AvatarModelInner({
             _scratchSyncTargetWPos.copy(offsetPos).applyQuaternion(_scratchSyncWQuat).add(_scratchSyncWPos);
             _scratchSyncTargetWQuat.copy(_scratchSyncWQuat).multiply(offsetQuat);
 
-            // Aplicar el ajuste manual que configuraste arriba
-            const sName = secondary.name.toLowerCase();
-            if (sName.includes('pelvis')) _scratchSyncTargetWPos.y += manualOffsets.pelvis;
-            else if (sName.includes('spine')) _scratchSyncTargetWPos.y += manualOffsets.spine;
-            else if (sName.includes('chest')) _scratchSyncTargetWPos.y += manualOffsets.chest;
-            else if (sName.includes('breast')) {
-                _scratchSyncTargetWPos.y += manualOffsets.breast;
+            // Aplicar el ajuste manual pre-calculado (0 string matches en bucle de render)
+            if (manualOffsetY !== 0) {
+                _scratchSyncTargetWPos.y += manualOffsetY;
             }
-            else if (sName.includes('neck')) _scratchSyncTargetWPos.y += manualOffsets.neck;
-            else if (sName.includes('head') || sName.includes('eye')) _scratchSyncTargetWPos.y += manualOffsets.head;
-            else if (sName.includes('leg') || sName.includes('thigh') || sName.includes('calf') || sName.includes('foot') || sName.includes('toe')) _scratchSyncTargetWPos.y += manualOffsets.leg;
-            else if (sName.includes('arm') || sName.includes('hand') || sName.includes('finger')) _scratchSyncTargetWPos.y += manualOffsets.arm;
 
             if (secondary.parent) {
-                secondary.position.copy(secondary.parent.worldToLocal(_scratchSyncTargetWPos));
+                const localTarget = secondary.parent.worldToLocal(_scratchSyncTargetWPos.clone());
+                if (Number.isFinite(localTarget.x) && Number.isFinite(localTarget.y) && Number.isFinite(localTarget.z)) {
+                    secondary.position.copy(localTarget);
+                }
                 secondary.parent.getWorldQuaternion(_scratchSyncParentWQuat);
                 secondary.quaternion.copy(_scratchSyncParentWQuat.invert().multiply(_scratchSyncTargetWQuat));
-            } else {
+            } else if (Number.isFinite(_scratchSyncTargetWPos.x)) {
                 secondary.position.copy(_scratchSyncTargetWPos);
                 secondary.quaternion.copy(_scratchSyncTargetWQuat);
             }
+            secondary.updateMatrixWorld(true);
 
             // Registrar rotación base para JigglePhysics (pechos, faldas, etc.)
-            secondary.userData.ikBaseRotation = secondary.quaternion.clone();
-        });
-
-        // 8. Actualizar Jiggle Physics (Ropa, Cabello, Pechos)
-        // CRÍTICO: Debe correr DESPUÉS de sincronizar el esqueleto y usar la posición mundial real de caderas/espina
-        if (jigglePhysicsRef.current) {
-            jigglePhysicsRef.current.update(delta, hipsRef.current || spineRef.current || modelRef.current, t);
-            // Actualizar matrices de esqueletos con array cacheado (0 scene graph traversal)
-            for (let i = 0; i < cachedSkinnedMeshesRef.current.length; i++) {
-                cachedSkinnedMeshesRef.current[i].skeleton?.update();
-            }
+            secondary.userData.ikBaseRotation = secondary.quaternion;
         }
+
+        // 8. Jiggle Physics se ejecuta en el segundo useFrame (tras aplicar también offsets musicales de brazos/manos)
+        // para que manos y antebrazos colisionen con pechos y pelo con las matrices finales del frame.
 
         // 9. Attach floating boots to the right foot (REMOVED)
         // No debemos trasladar un SkinnedMesh porque ya es deformado por sus huesos.
@@ -4740,18 +5210,51 @@ function AvatarModelInner({
     useEffect(() => {
         const handleClothingAction = (event: any) => {
             const action = event.detail?.action;
+            const itemName = event.detail?.itemName;
             if (!action || !clothingManagerRef.current) return;
-            console.log('👗 [AvatarViewer3D] Recibido evento de ropa:', action);
+            console.log('👗 [AvatarViewer3D] Recibido evento de ropa:', action, itemName || '');
 
             try {
                 if (action === 'strip_layer') clothingManagerRef.current.stripLayer();
                 else if (action === 'restore_layer') clothingManagerRef.current.restoreLayer();
                 else if (action === 'strip_full') clothingManagerRef.current.stripFull();
                 else if (action === 'dress_full') clothingManagerRef.current.dressFull();
+                else if (action === 'hide_item' && itemName) clothingManagerRef.current.toggleItemByQuery(itemName, false);
+                else if (action === 'show_item' && itemName) clothingManagerRef.current.toggleItemByQuery(itemName, true);
+                else if (action === 'toggle_item' && itemName) clothingManagerRef.current.toggleItemByQuery(itemName);
             } catch (err) {
                 console.error("Error ejecutando acción de ropa:", err);
             }
         };
+
+        const handleClothingPhysicsToggle = (event: any) => {
+            const { itemName, enabled } = event.detail || {};
+            if (!itemName || !enabled || !jigglePhysicsRef.current || !modelRef.current) return;
+            const cleanTarget = itemName.toLowerCase().replace(/[^a-z0-9\u3040-\u30ff\u4e00-\u9faf]/g, '');
+            const itemObj = clothingManagerRef.current?.getItems().find(i => i.name === itemName);
+            const displayTokens = (itemObj?.displayName || '').toLowerCase().split(/\s+/).filter((w: string) => w.length >= 3);
+            let added = 0;
+            modelRef.current.traverse((obj: any) => {
+                if (!obj.isBone) return;
+                const bn = (obj.name || '').toLowerCase();
+                const matchesRaw = cleanTarget.length >= 2 && bn.includes(cleanTarget);
+                const matchesDisplay = displayTokens.some((tok: string) => bn.includes(tok));
+                const isChainOrTail = (bn.includes('tail') || bn.includes('尾') || bn.includes('chain') || bn.includes('鎖') || bn.includes('ribbon') || bn.includes('紐')) &&
+                    (cleanTarget.includes('tail') || cleanTarget.includes('尾') || cleanTarget.includes('chain') || cleanTarget.includes('鎖') || displayTokens.includes('cola') || displayTokens.includes('cadena'));
+                if (matchesRaw || matchesDisplay || isChainOrTail) {
+                    jigglePhysicsRef.current!.addBone(obj, {
+                        stiffness: 0.16,
+                        damping: 0.90,
+                        gravity: 0.03,
+                        intensity: 0.95,
+                        maxAngle: Math.PI / 5
+                    });
+                    added++;
+                }
+            });
+            console.log(`🌊 [ClothingPhysics] Activadas físicas para "${itemName}" (${added} huesos vinculados).`);
+        };
+        window.addEventListener('nova-clothing-physics-toggle', handleClothingPhysicsToggle);
 
         const handleNovaAction = (event: any) => {
             const act = event.detail?.action;
@@ -4766,6 +5269,7 @@ function AvatarModelInner({
 
             // Configurar trigger de animación interna (tongueRef en useFrame)
             if (act === 'suck' || act === 'lick' || act === 'tongue_out' || act === 'deepthroat') {
+                window.dispatchEvent(new CustomEvent('aiko-face', { detail: { expression: 'tongue_out', intensity: 1.0 } }));
                 if (tongueMeshRef.current && tongueRef.current !== null) {
                     tongueMeshRef.current.morphTargetInfluences![tongueRef.current] = act === 'deepthroat' ? 1.0 : 0.85;
                 }
@@ -5112,6 +5616,88 @@ function AvatarModelInner({
         };
         window.addEventListener('nova-walk-to', handleNovaWalkTo);
 
+        // ── aiko-face: activa expresiones faciales vía morphs con timer ──────
+        const handleAikoFace = (event: any) => {
+            const action: string = event.detail?.action || event.detail?.expression;
+            if (!action) return;
+            const isTongueOrAhegao = action.includes('tongue') || action.includes('lengua') || action.includes('ahegao');
+            const duration = typeof event.detail?.duration === 'number'
+                ? event.detail.duration
+                : (action.includes('ahegao') ? 5.0 : isTongueOrAhegao ? 4.0 : 1.5);
+            console.log(`👄 [AvatarViewer3D] aiko-face → ${action}`);
+            activeFacialActionRef.current = { action, timer: 0, duration };
+            (window as any).__novaTongueOut = isTongueOrAhegao;
+            if (isTongueOrAhegao) {
+                setTimeout(() => {
+                    if (!activeFacialActionRef.current) (window as any).__novaTongueOut = false;
+                }, duration * 1000 + 100);
+            }
+            if (action.includes('ahegao')) {
+                window.dispatchEvent(new CustomEvent('nova-camera-preset', { detail: { preset: 'face' } }));
+            }
+        };
+        window.addEventListener('aiko-face', handleAikoFace);
+
+        // ── nova-conscious-move: movimientos conscientes de cejas/ojos (morph) ──
+        const handleConsciousMove = (event: any) => {
+            const { body_part, movement, intensity = 0.7, duration_ms = 1200 } = event.detail || {};
+            if (!body_part || !movement) return;
+
+            // Soporte para morphs de cejas/ojos/boca
+            const isFacePart = ['left_eyebrow', 'right_eyebrow', 'both_eyebrows', 'eyes', 'mouth'].includes(body_part);
+            if (!isFacePart) return;
+
+            console.log(`🧠 [AvatarViewer3D] conscious-morph → ${body_part}:${movement} (${intensity})`);
+
+            // Mapear a nombre de acción facial compatible con el render loop de morphs
+            let facialAction = '';
+            if (body_part === 'left_eyebrow' && movement === 'raise') facialAction = 'brow_raise_left';
+            else if (body_part === 'right_eyebrow' && movement === 'raise') facialAction = 'brow_raise_right';
+            else if (body_part === 'both_eyebrows' && movement === 'raise') facialAction = 'brow_raise';
+            else if (body_part.includes('eyebrow') && movement === 'lower') facialAction = 'brow_frown';
+            else if (body_part === 'eyes' && movement === 'squint') facialAction = 'squint';
+            else if (body_part === 'eyes' && movement === 'widen') facialAction = 'eyes_wide';
+            else if (body_part === 'eyes' && (movement === 'wink' || movement === 'wink_left')) facialAction = 'wink_left';
+            else if (body_part === 'eyes' && movement === 'wink_right') facialAction = 'wink_right';
+            else if (body_part === 'eyes' && movement === 'close') facialAction = 'close_eyes';
+            else return;
+
+            activeFacialActionRef.current = {
+                action: facialAction,
+                timer: 0,
+                duration: (duration_ms / 1000) * 1.5
+            };
+        };
+        window.addEventListener('nova-conscious-move', handleConsciousMove);
+
+        // ── nova-extract-subclip: extrae un extracto de una animación VMD o clip cargado ──
+        const handleExtractSubClip = (event: any) => {
+            const { source, name, start, end, mask, autoplay = true } = event.detail || {};
+            if (!animationManagerRef.current || !source || !name) return;
+            const sub = animationManagerRef.current.extractSubClip(source, name, start || 0, end || 2, mask);
+            if (sub && autoplay) {
+                animationManagerRef.current.play(name, { priority: 9, loop: false, blendDuration: 0.35 });
+            }
+        };
+        window.addEventListener('nova-extract-subclip', handleExtractSubClip);
+
+        // ── nova-live-mocap: aplica pose en tiempo real desde Cámara/Video/Editor de Avatar Studio ──
+        const handleLiveMocap = (event: any) => {
+            liveMocapPoseRef.current = event.detail || null;
+        };
+        window.addEventListener('nova-live-mocap', handleLiveMocap);
+
+        // ── nova-creator-mode: detiene Idle/animaciones y deja al avatar quieto durante la creación ──
+        const handleCreatorMode = (event: any) => {
+            const active = Boolean(event.detail?.active);
+            creatorQuietModeRef.current = active;
+            if (active) {
+                stopCurrentAnimation();
+                if (mixerRef.current) mixerRef.current.stopAllAction();
+            }
+        };
+        window.addEventListener('nova-creator-mode', handleCreatorMode);
+
         return () => {
             window.removeEventListener('nova-clothing-action', handleClothingAction);
             window.removeEventListener('nova-action', handleNovaAction);
@@ -5122,6 +5708,11 @@ function AvatarModelInner({
             window.removeEventListener('nova-dance', handleNovaDance);
             window.removeEventListener('nova-stop-dance', handleNovaStopDance);
             window.removeEventListener('nova-walk-to', handleNovaWalkTo);
+            window.removeEventListener('aiko-face', handleAikoFace);
+            window.removeEventListener('nova-conscious-move', handleConsciousMove);
+            window.removeEventListener('nova-extract-subclip', handleExtractSubClip);
+            window.removeEventListener('nova-live-mocap', handleLiveMocap);
+            window.removeEventListener('nova-creator-mode', handleCreatorMode);
         };
     }, []);
 
@@ -5197,6 +5788,16 @@ function AvatarModelInner({
 
     useFrame((state, delta) => {
         const isExternalAnimPlaying = (animationManagerRef.current?.isPlayingExternal() ?? false) || externalAnimPlayingRef.current;
+
+        // Limpiar backup de huesos en transiciones de animación externa para no acumular Grants/IK previos
+        if (isPMX && ikSolverRef.current) {
+            if (isExternalAnimPlaying && !prevExternalAnimPlayingRef.current) {
+                ikSolverRef.current.reset?.();
+            } else if (!isExternalAnimPlaying && prevExternalAnimPlayingRef.current) {
+                ikSolverRef.current.clearBackup?.();
+            }
+        }
+        prevExternalAnimPlayingRef.current = isExternalAnimPlaying;
         // Decay gradual del impacto musical (CRITICO para que deje de moverse)
         musicEnergyRef.current = THREE.MathUtils.lerp(musicEnergyRef.current, 0, delta * 3);
 
@@ -5342,6 +5943,22 @@ function AvatarModelInner({
             if (rightShineRef.current) applyTransientOffset(rightShineRef.current, 'x', 0);
         }
 
+        // --- 3.5. JIGGLE PHYSICS + COLISIÓN DE MANOS/BRAZOS CON PECHOS Y PELO ---
+        // Corre después de TODAS las animaciones (VMD/GLB mixer, ProceduralAnimator, IK y baile musical)
+        if (jigglePhysicsRef.current) {
+            if (modelRef.current) {
+                modelRef.current.updateMatrixWorld(true);
+            }
+            jigglePhysicsRef.current.update(
+                Math.min(delta, 0.05),
+                hipsRef.current || spineRef.current || modelRef.current || undefined,
+                state.clock.getElapsedTime()
+            );
+            for (let i = 0; i < cachedSkinnedMeshesRef.current.length; i++) {
+                cachedSkinnedMeshesRef.current[i].skeleton?.update();
+            }
+        }
+
         // --- 4. FLUID PARTICLE ANIMATION ---
         if (fluidParticlesRef.current.length > 0) {
             for (let i = fluidParticlesRef.current.length - 1; i >= 0; i--) {
@@ -5451,19 +6068,23 @@ function AvatarModelInner({
                 );
                 jigglePhysicsRef.current.applyImpulse(jiggleTarget, impulse);
             } else if (interactionType === 'grab' || interactionType === 'pull') {
-                // Toque / Agarre inicial: compresión y sacudida elástica viva
+                // Toque / Agarre inicial: compresión contenida y arrastre suave
+                lastDragTargetRef.current = jiggleTarget;
                 const impulse = new THREE.Vector3(
-                    (Math.random() - 0.5) * 0.8,
-                    (Math.random() - 0.5) * 0.8,
-                    isBack ? 2.0 : -2.0
+                    (Math.random() - 0.5) * 0.2,
+                    (Math.random() - 0.5) * 0.2,
+                    isBack ? 0.7 : -0.7
                 );
                 jigglePhysicsRef.current.applyImpulse(jiggleTarget, impulse);
             } else if (interactionType === 'release') {
-                // Soltado elástico: rebote vibrante y jugoso al liberar la masa tras estirarla/moldearla
+                lastDragTargetRef.current = null;
+                lastDragMouseRef.current = null;
+                jigglePhysicsRef.current.releaseGrab();
+                // Soltado elástico natural (sin rebote descontrolado)
                 const impulse = new THREE.Vector3(
-                    (Math.random() - 0.5) * 1.0,
-                    (Math.random() - 0.5) * 1.0,
-                    isBack ? -3.2 : 3.2
+                    (Math.random() - 0.5) * 0.45,
+                    (Math.random() - 0.5) * 0.45,
+                    isBack ? -1.6 : 1.6
                 );
                 jigglePhysicsRef.current.applyImpulse(jiggleTarget, impulse);
             }
@@ -5497,6 +6118,11 @@ function AvatarModelInner({
                 scale={modelScale}
                 position={modelPosition}
                 onPointerDown={(e: any) => {
+                    // Si el click impactó un hitbox de interacción (pechos, glúteos, cabeza, etc.), no interceptar
+                    if (e.object?.userData?.isHitbox || e.object?.parent?.userData?.isHitbox) {
+                        return;
+                    }
+
                     let clickedName = e.object?.name;
                     let boneName = '';
                     if (e.face && e.object?.material) {
@@ -5506,34 +6132,10 @@ function AvatarModelInner({
                             clickedName = mats[matIndex].name;
                         }
                     }
-                    
-                    if (e.object?.isSkinnedMesh && e.face && e.object.geometry?.attributes?.skinIndex && e.object.geometry?.attributes?.skinWeight) {
-                        try {
-                            const skinIndexAttr = e.object.geometry.attributes.skinIndex;
-                            const skinWeightAttr = e.object.geometry.attributes.skinWeight;
-                            const vertexIdx = e.face.a;
-                            
-                            let maxWeight = -1;
-                            let maxBoneIndex = -1;
-                            
-                            for (let i = 0; i < skinIndexAttr.itemSize; i++) {
-                                const weight = skinWeightAttr.getComponent(vertexIdx, i);
-                                if (weight > maxWeight) {
-                                    maxWeight = weight;
-                                    maxBoneIndex = skinIndexAttr.getComponent(vertexIdx, i);
-                                }
-                            }
-                            
-                            if (maxBoneIndex !== -1 && e.object.skeleton?.bones[maxBoneIndex]) {
-                                boneName = e.object.skeleton.bones[maxBoneIndex].name;
-                            }
-                        } catch (err) {}
-                    }
 
                     if (clickedName || boneName) {
-                        e.stopPropagation();
-                        window.dispatchEvent(new CustomEvent('nova-select-part', { 
-                            detail: { partName: clickedName, boneName: boneName } 
+                        window.dispatchEvent(new CustomEvent('nova-select-part', {
+                            detail: { partName: clickedName, boneName: boneName }
                         }));
                     }
                 }}
@@ -5697,12 +6299,13 @@ function AvatarModel(props: {
     physicsMaxAngle: number;
     resetPhysicsTrigger: number;
 }) {
-    const safeModelUrl = props.modelUrl || '/models/grokani_lipsync.glb';
+    const safeModelUrl = props.modelUrl || '';
+    if (!safeModelUrl) return null;
     const lowerUrl = safeModelUrl.toLowerCase();
 
     // Detección estricta del tipo de modelo 3D: si es GLB/GLTF directo jamás debe pasar a MMDLoader
-    const isDirectGLTF = (lowerUrl.includes('.glb') || lowerUrl.includes('.gltf') || lowerUrl.includes('.vrm')) && !lowerUrl.includes('.zip') && !lowerUrl.includes('.rar') && !lowerUrl.includes('.7z');
-    const isArchiveOrCustom = !isDirectGLTF && (lowerUrl.includes('.pmx') || lowerUrl.includes('.pmd') || lowerUrl.includes('.zip') || lowerUrl.includes('.rar') || lowerUrl.includes('.7z') || lowerUrl.includes('.fbx'));
+    const isDirectGLTF = (lowerUrl.includes('.glb') || lowerUrl.includes('.gltf') || lowerUrl.includes('.vrm')) && !lowerUrl.includes('.zip') && !lowerUrl.includes('.rar') && !lowerUrl.includes('.7z') && !lowerUrl.includes('.zipmod');
+    const isArchiveOrCustom = !isDirectGLTF && (lowerUrl.includes('.pmx') || lowerUrl.includes('.pmd') || lowerUrl.includes('.zip') || lowerUrl.includes('.rar') || lowerUrl.includes('.7z') || lowerUrl.includes('.zipmod') || lowerUrl.includes('.fbx'));
 
     if (isArchiveOrCustom) {
         return <PMXAvatarModel {...props} modelUrl={safeModelUrl} />;
@@ -5739,18 +6342,23 @@ function CameraManager({ viewMode, controlsRef }: { viewMode: string, controlsRe
     const savedPreVmdState = useRef<{ pos: THREE.Vector3; target: THREE.Vector3 } | null>(null);
 
     // Coordenadas objetivo para cada modo (Cálculo dinámico basado en la posición de la cabeza)
+    const cachedHeadBoneRef = useRef<THREE.Object3D | null>(null);
     const getTargets = () => {
         let headX = 0;
         let headY = 2.65; // Default fallback
         let headZ = 0;
-        if (typeof window !== 'undefined' && (window as any).__activeAvatarScene) {
-            const scene = (window as any).__activeAvatarScene as THREE.Object3D;
-            const headBone = scene.getObjectByName('Head') || 
-                             scene.getObjectByName('mixamorigHead') || 
-                             scene.getObjectByName('head') ||
-                             scene.getObjectByName('J_Bip_C_Head') ||
-                             scene.getObjectByName('頭');
+        if (typeof window !== 'undefined') {
+            let headBone = cachedHeadBoneRef.current || (window as any).__activeHeadBone;
+            if (!headBone && (window as any).__activeAvatarScene) {
+                const scene = (window as any).__activeAvatarScene as THREE.Object3D;
+                headBone = scene.getObjectByName('Head') ||
+                    scene.getObjectByName('mixamorigHead') ||
+                    scene.getObjectByName('head') ||
+                    scene.getObjectByName('J_Bip_C_Head') ||
+                    scene.getObjectByName('頭');
+            }
             if (headBone) {
+                cachedHeadBoneRef.current = headBone;
                 const worldPos = new THREE.Vector3();
                 headBone.getWorldPosition(worldPos);
                 if (worldPos.y > 0.5 && worldPos.y < 3.5) {
@@ -5763,16 +6371,31 @@ function CameraManager({ viewMode, controlsRef }: { viewMode: string, controlsRe
         return {
             default: { pos: new THREE.Vector3(headX, headY + 0.55, headZ + 4.2), look: new THREE.Vector3(headX, headY - 0.45, headZ) },
             face: { pos: new THREE.Vector3(headX, headY + 0.1, headZ + 1.6), look: new THREE.Vector3(headX, headY, headZ) },
-            body: { pos: new THREE.Vector3(headX, headY - 1.15, headZ + 2.6), look: new THREE.Vector3(headX, headY - 1.55, headZ) },
+            closeup: { pos: new THREE.Vector3(headX, headY + 0.05, headZ + 1.05), look: new THREE.Vector3(headX, headY + 0.02, headZ) },
+            body: { pos: new THREE.Vector3(headX, headY - 0.25, headZ + 2.4), look: new THREE.Vector3(headX, headY - 0.45, headZ) },
             full: { pos: new THREE.Vector3(headX, headY - 1.25, headZ + 3.8), look: new THREE.Vector3(headX, headY - 1.65, headZ) },
             selfie: { pos: new THREE.Vector3(headX + 0.4, headY + 0.15, headZ + 1.0), look: new THREE.Vector3(headX, headY - 0.05, headZ) },
             back: { pos: new THREE.Vector3(headX, headY - 1.05, headZ - 3.8), look: new THREE.Vector3(headX, headY - 1.15, headZ) },
-            behind: { pos: new THREE.Vector3(headX, headY - 0.65, headZ - 3.2), look: new THREE.Vector3(headX, headY - 0.85, headZ) }, // Espalda más cercana
-            butt: { pos: new THREE.Vector3(headX, headY - 1.55, headZ - 2.0), look: new THREE.Vector3(headX, headY - 1.65, headZ) }, // Trasero
+            behind: { pos: new THREE.Vector3(headX, headY - 0.65, headZ - 3.2), look: new THREE.Vector3(headX, headY - 0.85, headZ) },
+            butt: { pos: new THREE.Vector3(headX, headY - 1.55, headZ - 2.0), look: new THREE.Vector3(headX, headY - 1.65, headZ) },
             ass: { pos: new THREE.Vector3(headX, headY - 1.55, headZ - 2.0), look: new THREE.Vector3(headX, headY - 1.65, headZ) },
             trasero: { pos: new THREE.Vector3(headX, headY - 1.55, headZ - 2.0), look: new THREE.Vector3(headX, headY - 1.65, headZ) },
+            profile_left: { pos: new THREE.Vector3(headX - 2.6, headY - 0.35, headZ), look: new THREE.Vector3(headX, headY - 0.45, headZ) },
+            left: { pos: new THREE.Vector3(headX - 2.6, headY - 0.35, headZ), look: new THREE.Vector3(headX, headY - 0.45, headZ) },
+            profile_right: { pos: new THREE.Vector3(headX + 2.6, headY - 0.35, headZ), look: new THREE.Vector3(headX, headY - 0.45, headZ) },
+            right: { pos: new THREE.Vector3(headX + 2.6, headY - 0.35, headZ), look: new THREE.Vector3(headX, headY - 0.45, headZ) },
+            three_quarter_left: { pos: new THREE.Vector3(headX - 2.0, headY - 0.25, headZ + 2.2), look: new THREE.Vector3(headX, headY - 0.45, headZ) },
+            three_quarter_right: { pos: new THREE.Vector3(headX + 2.0, headY - 0.25, headZ + 2.2), look: new THREE.Vector3(headX, headY - 0.45, headZ) },
+            high_angle: { pos: new THREE.Vector3(headX, headY + 1.85, headZ + 2.3), look: new THREE.Vector3(headX, headY - 0.55, headZ) },
+            top: { pos: new THREE.Vector3(headX, headY + 1.85, headZ + 2.3), look: new THREE.Vector3(headX, headY - 0.55, headZ) },
+            overhead: { pos: new THREE.Vector3(headX, headY + 2.8, headZ + 0.7), look: new THREE.Vector3(headX, headY - 0.7, headZ) },
+            low_angle: { pos: new THREE.Vector3(headX, headY - 1.95, headZ + 2.4), look: new THREE.Vector3(headX, headY - 0.55, headZ) },
+            low: { pos: new THREE.Vector3(headX, headY - 1.95, headZ + 2.4), look: new THREE.Vector3(headX, headY - 0.55, headZ) },
+            feet: { pos: new THREE.Vector3(headX, headY - 2.05, headZ + 2.0), look: new THREE.Vector3(headX, headY - 2.25, headZ) },
         } as Record<string, { pos: THREE.Vector3, look: THREE.Vector3 }>;
     };
+
+    const customCameraTargetRef = useRef<{ pos: THREE.Vector3; look: THREE.Vector3 } | null>(null);
 
     const [currentViewMode, setCurrentViewMode] = useState<string>(viewMode || 'default');
 
@@ -5868,24 +6491,136 @@ function CameraManager({ viewMode, controlsRef }: { viewMode: string, controlsRe
     // Listener para eventos de cámara disparados por comandos de voz/texto y Gemini
     useEffect(() => {
         const handlePresetEvent = (e: Event) => {
-            const detail = (e as CustomEvent).detail;
+            const detail = (e as CustomEvent).detail || {};
             const preset = (detail?.preset || detail?.view || '').toLowerCase().trim();
+            const adjust = detail?.adjust;
+            const customPos = detail?.customPos as [number, number, number] | undefined;
+            const customLook = detail?.customLook as [number, number, number] | undefined;
+            const fromMemory = !!detail?.fromMemory;
+
+            // Si hay una cámara cinemática VMD corriendo, liberarla para permitir ajustar la cámara durante la animación
+            if (isVmdCameraActive.current) {
+                if (vmdCameraMixerRef.current) {
+                    vmdCameraMixerRef.current.stopAllAction();
+                    vmdCameraMixerRef.current = null;
+                }
+                isVmdCameraActive.current = false;
+                savedPreVmdState.current = null;
+                if (camera instanceof THREE.PerspectiveCamera) {
+                    camera.fov = defaultFovRef.current;
+                    camera.updateProjectionMatrix();
+                }
+                if (controlsRef.current) {
+                    controlsRef.current.enabled = true;
+                }
+                console.log('🎥 [CameraManager] Cámara VMD liberada para ajuste en vivo durante animación.');
+            }
+
+            // 0. Reproducir toma personalizada aprendida
+            if (customPos && customLook) {
+                customCameraTargetRef.current = {
+                    pos: new THREE.Vector3(...customPos),
+                    look: new THREE.Vector3(...customLook)
+                };
+                setCurrentViewMode('custom');
+                isTransitioning.current = true;
+                return;
+            }
+
+            // 1. Ajuste relativo orbital / altura / zoom (ej. "gira a la izquierda", "más arriba", "acércate", "aléjate")
+            if (adjust && (typeof adjust.yawDeg === 'number' || typeof adjust.pitchDeg === 'number' || typeof adjust.zoomDelta === 'number' || typeof adjust.heightDelta === 'number')) {
+                const baseLook = (currentViewMode === 'custom' && customCameraTargetRef.current)
+                    ? customCameraTargetRef.current.look.clone()
+                    : (controlsRef.current ? controlsRef.current.target.clone() : new THREE.Vector3(0, 1.5, 0));
+                const basePos = (currentViewMode === 'custom' && customCameraTargetRef.current)
+                    ? customCameraTargetRef.current.pos.clone()
+                    : camera.position.clone();
+
+                const offset = basePos.sub(baseLook);
+                const spherical = new THREE.Spherical().setFromVector3(offset);
+
+                if (typeof adjust.yawDeg === 'number') {
+                    spherical.theta += THREE.MathUtils.degToRad(adjust.yawDeg);
+                }
+                if (typeof adjust.pitchDeg === 'number') {
+                    // En Three.js phi=0 es arriba (polo norte), phi=PI es abajo (polo sur)
+                    spherical.phi = THREE.MathUtils.clamp(
+                        spherical.phi - THREE.MathUtils.degToRad(adjust.pitchDeg),
+                        0.15,
+                        Math.PI - 0.15
+                    );
+                }
+                if (typeof adjust.zoomDelta === 'number') {
+                    spherical.radius = THREE.MathUtils.clamp(spherical.radius + adjust.zoomDelta, 0.75, 7.5);
+                }
+
+                const newOffset = new THREE.Vector3().setFromSpherical(spherical);
+                if (typeof adjust.heightDelta === 'number') {
+                    baseLook.y = THREE.MathUtils.clamp(baseLook.y + adjust.heightDelta, 0.2, 3.2);
+                }
+
+                const nextPos = baseLook.clone().add(newOffset);
+                customCameraTargetRef.current = {
+                    pos: nextPos,
+                    look: baseLook
+                };
+                setCurrentViewMode('custom');
+                isTransitioning.current = true;
+                if (!fromMemory) {
+                    animationMemory.recordShot({
+                        pos: [nextPos.x, nextPos.y, nextPos.z],
+                        look: [baseLook.x, baseLook.y, baseLook.z]
+                    });
+                }
+                console.log('🎥 [CameraManager] Ajuste relativo de cámara:', adjust);
+                return;
+            }
+
+            // 2. Presets nombrados (incluyendo 'dynamic')
             const targets = getTargets();
-            if (preset && targets[preset]) {
+            if (preset === 'dynamic' || (preset && targets[preset])) {
                 console.log(`🎥 [CameraManager] Preset de cámara recibido vía evento: "${preset}"`);
+                customCameraTargetRef.current = null;
                 setCurrentViewMode(preset);
                 isTransitioning.current = true;
+                if (!fromMemory) {
+                    animationMemory.recordShot({ preset });
+                }
             }
+        };
+
+        // Aplicar automáticamente la mejor toma aprendida cuando inicia una animación
+        const handleAnimShotRecall = (e: Event) => {
+            const detail = (e as CustomEvent).detail || {};
+            const animName = detail.resolvedName || detail.name;
+            if (!animName || animName.toLowerCase().includes('idle')) return;
+            const best = animationMemory.getBestShotForAnimation(animName);
+            if (!best) return;
+            setTimeout(() => {
+                if (isVmdCameraActive.current) return; // Respetar cámara VMD explícita si está activa
+                window.dispatchEvent(new CustomEvent('nova-camera-preset', {
+                    detail: {
+                        preset: best.preset,
+                        customPos: best.pos,
+                        customLook: best.look,
+                        fromMemory: true
+                    }
+                }));
+            }, 150);
         };
 
         window.addEventListener('nova-camera-preset', handlePresetEvent);
         window.addEventListener('aiko-camera-view', handlePresetEvent);
         window.addEventListener('aiko-camera-preset', handlePresetEvent);
+        window.addEventListener('nova-action-started', handleAnimShotRecall);
+        window.addEventListener('nova-load-animation', handleAnimShotRecall);
 
         return () => {
             window.removeEventListener('nova-camera-preset', handlePresetEvent);
             window.removeEventListener('aiko-camera-view', handlePresetEvent);
             window.removeEventListener('aiko-camera-preset', handlePresetEvent);
+            window.removeEventListener('nova-action-started', handleAnimShotRecall);
+            window.removeEventListener('nova-load-animation', handleAnimShotRecall);
         };
     }, []);
 
@@ -5913,7 +6648,7 @@ function CameraManager({ viewMode, controlsRef }: { viewMode: string, controlsRe
         const canvas = gl.domElement;
         canvas.addEventListener('pointerdown', onStart);
         canvas.addEventListener('wheel', onStart);
-        
+
         return () => {
             canvas.removeEventListener('pointerdown', onStart);
             canvas.removeEventListener('wheel', onStart);
@@ -5960,7 +6695,7 @@ function CameraManager({ viewMode, controlsRef }: { viewMode: string, controlsRe
 
             // Interpolamos suavemente la posición para evitar saltos bruscos
             camera.position.lerp(targetCamPos, 3.0 * delta);
-            
+
             if (controlsRef.current) {
                 controlsRef.current.target.lerp(targetCamLook, 5.0 * delta);
                 controlsRef.current.update();
@@ -5975,7 +6710,9 @@ function CameraManager({ viewMode, controlsRef }: { viewMode: string, controlsRe
         const targets = getTargets();
         const target = savedPreVmdState.current
             ? { pos: savedPreVmdState.current.pos, look: savedPreVmdState.current.target }
-            : (targets[currentViewMode] || targets.default);
+            : (currentViewMode === 'custom' && customCameraTargetRef.current)
+                ? customCameraTargetRef.current
+                : (targets[currentViewMode] || targets.default);
         const lerpFactor = 5.0 * delta; // Velocidad de transición
 
         // Mover cámara
@@ -6030,6 +6767,14 @@ const AvatarViewer3D: React.FC<AvatarViewer3DProps> = ({
     const [physicsSensitivity, setPhysicsSensitivity] = useState(0.015);
     const [physicsMaxAngle, setPhysicsMaxAngle] = useState(Math.PI / 1.5);
     const [resetPhysicsTrigger, setResetPhysicsTrigger] = useState(0);
+    const [webglRecoveryKey, setWebglRecoveryKey] = useState(0);
+
+    useEffect(() => {
+        return () => {
+            // Al desmontar el Canvas (ej: salir de Avatar Studio a Llamada), invalidar cache GPU
+            invalidatePMXModelCache();
+        };
+    }, []);
 
     const cameraFov = disableControls ? 30 : 50;
 
@@ -6102,7 +6847,8 @@ const AvatarViewer3D: React.FC<AvatarViewer3DProps> = ({
             />
 
             <Canvas
-                shadows
+                key={webglRecoveryKey}
+                shadows={false}
                 gl={{
                     powerPreference: 'high-performance',
                     antialias: true,
@@ -6124,15 +6870,20 @@ const AvatarViewer3D: React.FC<AvatarViewer3DProps> = ({
                         // Invalidar cache de modelos PMX: los buffers GPU son inválidos tras pérdida de contexto
                         invalidatePMXModelCache();
                         console.log('🔄 Intentando recuperar...');
+                        setTimeout(() => {
+                            setWebglRecoveryKey(k => (k < 3 ? k + 1 : k));
+                        }, 200);
                     });
 
                     canvas.addEventListener('webglcontextrestored', () => {
-                        console.log('✅ Contexto WebGL restaurado!');
+                        console.log('✅ Contexto WebGL restaurado! Remontando escena...');
                         state.gl.resetState();
+                        setWebglRecoveryKey(k => k + 1);
                     });
 
-                    // Pixel ratio limit
-                    state.gl.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+                    // Pixel ratio optimizado: 1.0x para máxima fluidez y respuesta instantánea a 60/120+ FPS
+                    // Evita estrangular la GPU en monitores 1080p/2K/4K sin pérdida visible de calidad
+                    state.gl.setPixelRatio(Math.min(window.devicePixelRatio, 1.0));
                     // Tone mapping y exposición correctos (exposure 1.0 = neutro, sin sobreexposición)
                     state.gl.toneMapping = THREE.ACESFilmicToneMapping;
                     state.gl.toneMappingExposure = 1.0;
@@ -6160,24 +6911,23 @@ const AvatarViewer3D: React.FC<AvatarViewer3DProps> = ({
                 {(() => {
                     const raw = (modelUrl || avatar?.modelUrl || '').toLowerCase();
                     const isGLTFModel = raw.includes('.glb') || raw.includes('.gltf') || raw.includes('.vrm');
-                    const isPMXModel = !isGLTFModel && (raw.includes('.pmx') || raw.includes('.pmd') || raw.includes('.zip') || raw.includes('.rar') || raw.includes('.7z'));
+                    const isPMXModel = !isGLTFModel && (raw.includes('.pmx') || raw.includes('.pmd') || raw.includes('.zip') || raw.includes('.rar') || raw.includes('.7z') || raw.includes('.zipmod'));
 
                     if (isPMXModel) {
                         // ── ILUMINACIÓN PMX/MMD ──────────────────────────────────────────────────────
-                        // Luces equilibradas para evitar lavar las texturas ni crear sobreexposición (washed out).
+                        // Luces equilibradas para calidez natural en el rostro y piel, evitando el tono pálido o lavado
                         return (
                             <>
-                                <ambientLight intensity={0.95} color="#ffffff" />
+                                <ambientLight intensity={0.88} color="#fff6f0" />
                                 <directionalLight
-                                    position={[2, 4, 4]}
-                                    intensity={0.85}
-                                    color="#fffaf0"
-                                    castShadow
+                                    position={[1.5, 3.5, 3.5]}
+                                    intensity={0.80}
+                                    color="#fff3eb"
                                 />
-                                {/* Fill frontal suave para iluminar sombras sin blanquear */}
-                                <directionalLight position={[-1.5, 1.5, 3]} intensity={0.35} color="#fff0e6" />
+                                {/* Fill frontal cálido y suave para resaltar el rubor y tonos de piel */}
+                                <directionalLight position={[-1.5, 1.2, 2.5]} intensity={0.42} color="#ffe8df" />
                                 {/* Rim trasero sutil */}
-                                <pointLight position={[0, 2.5, -2]} intensity={0.3} color="#dbeafe" />
+                                <pointLight position={[0, 2.5, -2]} intensity={0.25} color="#e0f2fe" />
                             </>
                         );
                     } else {
@@ -6189,7 +6939,6 @@ const AvatarViewer3D: React.FC<AvatarViewer3DProps> = ({
                                     position={[2, 5, 5]}
                                     intensity={modeLights.dirLightIntensity}
                                     color={modeLights.dirLightColor}
-                                    castShadow
                                 />
                                 {/* Fill light adaptada al modo */}
                                 <pointLight position={[-1.5, 1.5, 3]} intensity={modeLights.pointLightIntensity * 0.7} color={modeLights.pointLightColor} />
@@ -6204,7 +6953,7 @@ const AvatarViewer3D: React.FC<AvatarViewer3DProps> = ({
                 {(() => {
                     const raw = (modelUrl || avatar?.modelUrl || '').toLowerCase();
                     const isPMXModel = !raw.includes('.glb') && !raw.includes('.gltf') && !raw.includes('.vrm') &&
-                        (raw.includes('.pmx') || raw.includes('.pmd') || raw.includes('.zip') || raw.includes('.rar') || raw.includes('.7z'));
+                        (raw.includes('.pmx') || raw.includes('.pmd') || raw.includes('.zip') || raw.includes('.rar') || raw.includes('.7z') || raw.includes('.zipmod'));
                     return <Environment preset="studio" environmentIntensity={isPMXModel ? 0.65 : 0.35} />;
                 })()}
 
@@ -6241,6 +6990,10 @@ const AvatarViewer3D: React.FC<AvatarViewer3DProps> = ({
                         makeDefault
                         ref={controlsRef}
                         enabled={!isHandTrackingActive}
+                        enableDamping={true}
+                        dampingFactor={0.08}
+                        minDistance={0.65}
+                        maxDistance={12}
                         // Target inicial (se sobreescribe por CameraManager)
                         target={[0, 2.2, 0]}
                         mouseButtons={{

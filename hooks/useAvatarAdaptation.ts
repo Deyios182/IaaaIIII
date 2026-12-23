@@ -9,6 +9,7 @@
 import { useEffect, useRef } from 'react';
 import { AvatarLearningService } from '../services/AvatarLearningService';
 import { AvatarSettings } from '../types';
+import { modelStore } from '../utils/modelStore';
 
 interface UseAvatarAdaptationProps {
   userMessage: string;
@@ -29,40 +30,31 @@ export function useAvatarAdaptation({
     if (!enabled || !userMessage || userMessage === lastProcessedMessageRef.current) return;
     lastProcessedMessageRef.current = userMessage;
 
-    // 1. Detectar preferencias explícitas ("me gusta cuando usas...")
-    const explicit = AvatarLearningService.learnExplicitPreference(userMessage);
-    if (explicit) {
-      console.log(`🧠 [useAvatarAdaptation] Preferencia explícita detectada: ${explicit.avatar} para ${explicit.topicOrMood}`);
-      const modelUrl = explicit.avatar === 'Nova Anime' ? '/models/nova-avatar.glb' : '/models/grokani_lipsync.glb';
-      
-      if (currentAvatar.name !== explicit.avatar) {
-        updateAvatar({
-          modelUrl,
-          name: explicit.avatar
-        });
+    const processAdaptation = async () => {
+      // 1. Detectar preferencias explícitas ("me gusta cuando usas...")
+      const explicit = AvatarLearningService.learnExplicitPreference(userMessage);
+      if (explicit) {
+        console.log(`🧠 [useAvatarAdaptation] Preferencia explícita detectada: ${explicit.avatar} para ${explicit.topicOrMood}`);
+        const customModel = await modelStore.loadModelByNickname(explicit.avatar);
+        if (customModel && currentAvatar.name !== explicit.avatar) {
+          updateAvatar({
+            modelUrl: customModel.url,
+            name: explicit.avatar
+          });
+        }
+        return;
       }
-      return;
-    }
 
-    // 2. Aprendizaje implícito: Detectar contexto del mensaje del usuario
-    const contexts = AvatarLearningService.detectContext(userMessage);
-    if (contexts.length === 0) return;
+      // 2. Aprendizaje implícito: solo registra sugerencia en consola, sin cambiar la skin automáticamente
+      const contexts = AvatarLearningService.detectContext(userMessage);
+      if (contexts.length === 0) return;
 
-    // Obtener recomendación de avatar basado en el historial
-    const recommendation = AvatarLearningService.getBestAvatar(contexts);
-    if (recommendation) {
-      const { avatarName, confidence } = recommendation;
-      
-      // Si la confianza es alta (>0.6) y es diferente al actual, cambiar
-      if (confidence > 0.6 && currentAvatar.name !== avatarName) {
-        console.log(`🧠 [useAvatarAdaptation] Cambio automático sugerido: ${avatarName} (Confianza: ${(confidence * 100).toFixed(0)}%)`);
-        const modelUrl = avatarName === 'Nova Anime' ? '/models/nova-avatar.glb' : '/models/grokani_lipsync.glb';
-        
-        updateAvatar({
-          modelUrl,
-          name: avatarName
-        });
+      const recommendation = AvatarLearningService.getBestAvatar(contexts);
+      if (recommendation && recommendation.confidence > 0.6 && currentAvatar.name !== recommendation.avatarName) {
+        console.log(`🧠 [useAvatarAdaptation] Sugerencia (sin cambio automático): ${recommendation.avatarName} (Confianza: ${(recommendation.confidence * 100).toFixed(0)}%)`);
       }
-    }
+    };
+    
+    processAdaptation();
   }, [userMessage, currentAvatar.name, updateAvatar, enabled]);
 }

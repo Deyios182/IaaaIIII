@@ -19,6 +19,9 @@ export interface JiggleBone {
     lastParentWorldQuat?: THREE.Quaternion;
     lastParentWorldPos?: THREE.Vector3;
     offset?: THREE.Euler; // jiggle aparte de la pose del clip
+    isGrabbed?: boolean;
+    grabTarget?: THREE.Vector3;
+    baseScale?: THREE.Vector3;
 }
 
 export interface JiggleSettings {
@@ -35,8 +38,11 @@ export interface BodyCollider {
     boneB?: THREE.Object3D;
     offset: THREE.Vector3;
     offsetB?: THREE.Vector3;
+    worldOffset?: THREE.Vector3;
+    worldOffsetB?: THREE.Vector3;
     radius: number;
     name: string;
+    isLimb?: boolean;
     targetTypes: Array<'breast' | 'butt' | 'hair' | 'all'>;
     lastWorldPos?: THREE.Vector3;
     velocity?: THREE.Vector3;
@@ -144,6 +150,7 @@ const STRUCTURAL_EXCLUDES = [
     'スカート', '裾', 'ドレス', 'ワンピース', 'ワンピ', '服', '衣服', '上衣', '外套', '衣装', 'コルセット', '袖', '帯', '腰带', '腰饰', '胸饰', '发饰', '饰品', '背饰', 'マント',
     'リボン', 'フリル', '紐', 'ヒモ', '布', 'ネクタイ',
     '裙', '裙摆', '裙子', '前裙', '后裙', '左裙', '右裙', '短裙', '长裙', '百褶裙', '下摆', '下擺', '前摆', '前擺', '后摆', '後擺', '飘带', '飄帶',
+    '披风', '斗篷', '衣摆', '丝带', 'ショール', 'ケープ', 'スカーフ', 'マフラー',
     // Ropa interior y lencería (protegida para no flotar ni desprenderse)
     'underwear', 'bra', 'brassiere', 'panty', 'panties', 'thong', 'lingerie', 'bikini', 'swimsuit', 'shitagi',
     'sujetador', 'braga', 'bragas', 'calzon',
@@ -366,16 +373,40 @@ export function detectBoneType(boneName: string): 'breast' | 'butt' | 'hair' | '
     return 'other';
 }
 
-function computeTipOffset(bone: THREE.Object3D, type: 'breast' | 'butt' | 'hair' | 'clothing' | 'other'): { tipOffset: THREE.Vector3, baseLocalDir: THREE.Vector3, particleRadius: number } {
+function computeTipOffset(bone: THREE.Object3D, type: 'breast' | 'butt' | 'hair' | 'clothing' | 'other', metricScale: number = 1.0): { tipOffset: THREE.Vector3, baseLocalDir: THREE.Vector3, particleRadius: number } {
     let tipOffset = new THREE.Vector3();
     let particleRadius = 0.05;
 
-    // Si tiene un hueso hijo, la dirección exacta al hijo es el tip natural
+    bone.updateWorldMatrix(true, false);
+    const boneWorldPos = new THREE.Vector3();
+    bone.getWorldPosition(boneWorldPos);
+
+    // Para pechos y glúteos, colocar siempre la esfera volumétrica en la copa frontal/trasera en metros reales
+    // (muchos rigs PMX/GLB tienen sub-huesos muy cortos o sin hijos, lo que dejaba la esfera enterrada en las costillas)
+    if (type === 'breast' || type === 'butt') {
+        particleRadius = type === 'breast' ? 0.088 : 0.082;
+        const worldDir = type === 'breast'
+            ? new THREE.Vector3(0, 0.005, 0.078 * metricScale)
+            : new THREE.Vector3(0, -0.01, -0.078 * metricScale);
+        const targetWorldPoint = boneWorldPos.clone().add(worldDir);
+        bone.worldToLocal(targetWorldPoint);
+        tipOffset.copy(targetWorldPoint);
+        if (tipOffset.length() < 0.005) {
+            tipOffset.set(0, 0, type === 'breast' ? 0.078 : -0.078);
+        }
+        return {
+            tipOffset,
+            baseLocalDir: tipOffset.clone().normalize(),
+            particleRadius
+        };
+    }
+
+    // Si tiene un hueso hijo (ej. cadena de pelo), la dirección exacta al hijo es el tip natural
     if (bone.children && bone.children.length > 0) {
         const childBone = bone.children.find((c: any) => c.isBone || c.type === 'Object3D') as THREE.Object3D | undefined;
-        if (childBone && childBone.position.length() > 0.02) {
+        if (childBone && childBone.position.length() > 0.015) {
             tipOffset.copy(childBone.position);
-            particleRadius = (type === 'breast' || type === 'butt') ? 0.065 : 0.035;
+            particleRadius = 0.042;
             return {
                 tipOffset,
                 baseLocalDir: tipOffset.clone().normalize(),
@@ -384,31 +415,20 @@ function computeTipOffset(bone: THREE.Object3D, type: 'breast' | 'butt' | 'hair'
         }
     }
 
-    // Si es un hueso hoja (sin hijos, ej. pechos o mechón terminal)
-    bone.updateWorldMatrix(true, false);
-    const boneWorldPos = new THREE.Vector3();
-    bone.getWorldPosition(boneWorldPos);
-
-    let worldForwardDir = new THREE.Vector3(0, 0, 0.09); // Pechos: hacia adelante
-    if (type === 'breast') {
-        particleRadius = 0.065;
-        worldForwardDir.set(0, 0.01, 0.085);
-    } else if (type === 'butt') {
-        particleRadius = 0.065; // Idéntico a los pechos para la misma sensación de masa y colisión
-        worldForwardDir.set(0, -0.01, -0.085); // Hacia atrás simétrico con los pechos
-    } else if (type === 'hair') {
-        particleRadius = 0.035;
-        worldForwardDir.set(0, -0.16, -0.02);
+    // Hueso hoja (mechón terminal u oreja)
+    let worldForwardDir = new THREE.Vector3(0, -0.14 * metricScale, -0.015 * metricScale);
+    if (type === 'hair') {
+        particleRadius = 0.042;
     } else {
         particleRadius = 0.04;
-        worldForwardDir.set(0, -0.10, 0);
+        worldForwardDir.set(0, -0.10 * metricScale, 0);
     }
 
     const targetWorldPoint = boneWorldPos.clone().add(worldForwardDir);
     bone.worldToLocal(targetWorldPoint);
     tipOffset.copy(targetWorldPoint);
 
-    if (tipOffset.length() < 0.01) {
+    if (tipOffset.length() < 0.005) {
         tipOffset.copy(worldForwardDir);
     }
 
@@ -477,6 +497,11 @@ export class JigglePhysicsSystem {
     private tempRootWorldPos: THREE.Vector3 = new THREE.Vector3();
     private windX: number = 0;
     private windZ: number = 0;
+    private calibratedSceneScale: boolean = false;
+    private lastCalibratedRootScale: number = 0;
+    private metricScale: number = 1.0;
+    private headRef: THREE.Object3D | null = null;
+    private hipsRef: THREE.Object3D | null = null;
 
     constructor(settings: Partial<JiggleSettings> = {}) {
         this.settings = { ...DEFAULT_JIGGLE_SETTINGS, ...settings };
@@ -485,6 +510,8 @@ export class JigglePhysicsSystem {
     // Configurar colliders corporales dinámicos (cabeza, rostro, cuello, hombros, espalda, brazos y piernas para pelo largo)
     setupBodyColliders(refs: BodyColliderRefs, model?: THREE.Object3D): void {
         this.colliders = [];
+        this.calibratedSceneScale = false;
+        this.lastCalibratedRootScale = 0;
 
         // Fallbacks automáticos exhaustivos si alguna referencia no vino explícita (soporte MMD/PMX, Mixamo, VRM, GLTF)
         if (model) {
@@ -514,12 +541,16 @@ export class JigglePhysicsSystem {
             if (!refs.rightBreast) refs.rightBreast = findB(['breast.r', 'breast_r', 'bust.r', 'boob.r', '右胸']) || null;
         }
 
+        this.headRef = refs.head || null;
+        this.hipsRef = refs.hips || null;
+
         // 0. Cráneo y Cabeza (impide que mechones superiores y posteriores penetren en el cráneo)
         if (refs.head) {
             this.colliders.push({
                 type: 'sphere',
                 bone: refs.head,
-                offset: new THREE.Vector3(0, 0.05, -0.01),
+                offset: new THREE.Vector3(0, 0, 0),
+                worldOffset: new THREE.Vector3(0, 0.05, -0.01),
                 radius: 0.125,
                 name: 'head_skull',
                 targetTypes: ['hair']
@@ -528,7 +559,8 @@ export class JigglePhysicsSystem {
             this.colliders.push({
                 type: 'sphere',
                 bone: refs.head,
-                offset: new THREE.Vector3(0, 0.01, 0.075),
+                offset: new THREE.Vector3(0, 0, 0),
+                worldOffset: new THREE.Vector3(0, 0.01, 0.075),
                 radius: 0.110,
                 name: 'head_face',
                 targetTypes: ['hair']
@@ -541,7 +573,8 @@ export class JigglePhysicsSystem {
             this.colliders.push({
                 type: 'sphere',
                 bone: neckBone,
-                offset: refs.neck ? new THREE.Vector3(0, 0.02, 0) : new THREE.Vector3(0, -0.06, 0),
+                offset: new THREE.Vector3(0, 0, 0),
+                worldOffset: refs.neck ? new THREE.Vector3(0, 0.02, 0) : new THREE.Vector3(0, -0.06, 0),
                 radius: 0.095,
                 name: 'neck_col',
                 targetTypes: ['hair']
@@ -554,7 +587,8 @@ export class JigglePhysicsSystem {
             this.colliders.push({
                 type: 'sphere',
                 bone: refs.spine,
-                offset: new THREE.Vector3(0, 0.04, 0.02),
+                offset: new THREE.Vector3(0, 0, 0),
+                worldOffset: new THREE.Vector3(0, 0.04, 0.02),
                 radius: 0.155,
                 name: 'chest',
                 targetTypes: ['hair']
@@ -563,7 +597,8 @@ export class JigglePhysicsSystem {
             this.colliders.push({
                 type: 'sphere',
                 bone: refs.spine,
-                offset: new THREE.Vector3(0, 0.13, 0.00),
+                offset: new THREE.Vector3(0, 0, 0),
+                worldOffset: new THREE.Vector3(0, 0.13, 0.00),
                 radius: 0.160,
                 name: 'shoulders_hair',
                 targetTypes: ['hair']
@@ -572,7 +607,8 @@ export class JigglePhysicsSystem {
             this.colliders.push({
                 type: 'sphere',
                 bone: refs.spine,
-                offset: new THREE.Vector3(0, 0.03, -0.075),
+                offset: new THREE.Vector3(0, 0, 0),
+                worldOffset: new THREE.Vector3(0, 0.03, -0.075),
                 radius: 0.165,
                 name: 'torso_back',
                 targetTypes: ['hair']
@@ -584,8 +620,9 @@ export class JigglePhysicsSystem {
             this.colliders.push({
                 type: 'sphere',
                 bone: refs.leftBreast,
-                offset: new THREE.Vector3(0, 0, 0.03),
-                radius: 0.075,
+                offset: new THREE.Vector3(0, 0, 0),
+                worldOffset: new THREE.Vector3(0, 0, 0.05),
+                radius: 0.085,
                 name: 'breastL_surface',
                 targetTypes: ['hair']
             });
@@ -594,8 +631,9 @@ export class JigglePhysicsSystem {
             this.colliders.push({
                 type: 'sphere',
                 bone: refs.rightBreast,
-                offset: new THREE.Vector3(0, 0, 0.03),
-                radius: 0.075,
+                offset: new THREE.Vector3(0, 0, 0),
+                worldOffset: new THREE.Vector3(0, 0, 0.05),
+                radius: 0.085,
                 name: 'breastR_surface',
                 targetTypes: ['hair']
             });
@@ -608,9 +646,11 @@ export class JigglePhysicsSystem {
                 bone: refs.leftUpperArm,
                 boneB: refs.leftForeArm || refs.leftUpperArm,
                 offset: new THREE.Vector3(0, 0, 0),
-                offsetB: refs.leftForeArm ? new THREE.Vector3(0, 0, 0) : new THREE.Vector3(0.22, 0, 0),
-                radius: 0.085,
+                offsetB: new THREE.Vector3(0, 0, 0),
+                worldOffsetB: refs.leftForeArm ? undefined : new THREE.Vector3(0.22, 0, 0),
+                radius: 0.062,
                 name: 'upperArmL',
+                isLimb: true,
                 targetTypes: ['breast', 'butt', 'hair']
             });
         }
@@ -620,9 +660,11 @@ export class JigglePhysicsSystem {
                 bone: refs.rightUpperArm,
                 boneB: refs.rightForeArm || refs.rightUpperArm,
                 offset: new THREE.Vector3(0, 0, 0),
-                offsetB: refs.rightForeArm ? new THREE.Vector3(0, 0, 0) : new THREE.Vector3(-0.22, 0, 0),
-                radius: 0.085,
+                offsetB: new THREE.Vector3(0, 0, 0),
+                worldOffsetB: refs.rightForeArm ? undefined : new THREE.Vector3(-0.22, 0, 0),
+                radius: 0.062,
                 name: 'upperArmR',
+                isLimb: true,
                 targetTypes: ['breast', 'butt', 'hair']
             });
         }
@@ -634,9 +676,11 @@ export class JigglePhysicsSystem {
                 bone: refs.leftForeArm,
                 boneB: refs.leftHand || refs.leftForeArm,
                 offset: new THREE.Vector3(0, 0, 0),
-                offsetB: refs.leftHand ? new THREE.Vector3(0, 0, 0) : new THREE.Vector3(0.2, 0, 0),
-                radius: 0.075,
+                offsetB: new THREE.Vector3(0, 0, 0),
+                worldOffsetB: refs.leftHand ? undefined : new THREE.Vector3(0.20, 0, 0),
+                radius: 0.056,
                 name: 'forearmL',
+                isLimb: true,
                 targetTypes: ['breast', 'butt', 'hair']
             });
         }
@@ -646,16 +690,17 @@ export class JigglePhysicsSystem {
                 bone: refs.rightForeArm,
                 boneB: refs.rightHand || refs.rightForeArm,
                 offset: new THREE.Vector3(0, 0, 0),
-                offsetB: refs.rightHand ? new THREE.Vector3(0, 0, 0) : new THREE.Vector3(-0.2, 0, 0),
-                radius: 0.075,
+                offsetB: new THREE.Vector3(0, 0, 0),
+                worldOffsetB: refs.rightHand ? undefined : new THREE.Vector3(-0.20, 0, 0),
+                radius: 0.056,
                 name: 'forearmR',
+                isLimb: true,
                 targetTypes: ['breast', 'butt', 'hair']
             });
         }
 
-        // Función auxiliar para vectores anatómicos de manos
+        // Función auxiliar para vectores anatómicos de manos (soporta PMX y GLB)
         const getHandVectors = (handBone: THREE.Object3D, isRight: boolean) => {
-            let offset = new THREE.Vector3(isRight ? -0.09 : 0.09, 0, 0);
             if (handBone.children && handBone.children.length > 0) {
                 const child = handBone.children.find((c: any) => {
                     const ln = c.name.toLowerCase();
@@ -664,24 +709,36 @@ export class JigglePhysicsSystem {
                 }) || handBone.children.find((c: any) => (c.isBone || c.type === 'Object3D') && c.position.length() > 0.015);
 
                 if (child && child.position.length() > 0.015) {
-                    offset.copy(child.position);
+                    return {
+                        hasFingerChild: true,
+                        palmLocal: child.position.clone().multiplyScalar(0.65),
+                        fingerLocal: child.position.clone().multiplyScalar(1.65),
+                        palmWorld: undefined,
+                        fingerWorld: undefined,
+                    };
                 }
             }
+            const sign = isRight ? -1 : 1;
             return {
-                palmOffset: offset.clone().multiplyScalar(0.55),
-                fingerOffset: offset.clone().multiplyScalar(1.20)
+                hasFingerChild: false,
+                palmLocal: new THREE.Vector3(0, 0, 0),
+                fingerLocal: new THREE.Vector3(0, 0, 0),
+                palmWorld: new THREE.Vector3(sign * 0.055, -0.02, 0),
+                fingerWorld: new THREE.Vector3(sign * 0.125, -0.04, 0),
             };
         };
 
         // 6. Manos Dinámicas (Esferas de palma + Cápsulas de dedos: colisión completa con pechos, trasero y pelo)
         if (refs.leftHand) {
-            const { palmOffset, fingerOffset } = getHandVectors(refs.leftHand, false);
+            const hv = getHandVectors(refs.leftHand, false);
             this.colliders.push({
                 type: 'sphere',
                 bone: refs.leftHand,
-                offset: palmOffset,
-                radius: 0.075,
+                offset: hv.palmLocal,
+                worldOffset: hv.palmWorld,
+                radius: 0.062,
                 name: 'handL_palm',
+                isLimb: true,
                 targetTypes: ['breast', 'butt', 'hair']
             });
             this.colliders.push({
@@ -689,20 +746,24 @@ export class JigglePhysicsSystem {
                 bone: refs.leftHand,
                 boneB: refs.leftHand,
                 offset: new THREE.Vector3(0, 0, 0),
-                offsetB: fingerOffset,
-                radius: 0.065,
+                offsetB: hv.fingerLocal,
+                worldOffsetB: hv.fingerWorld,
+                radius: 0.054,
                 name: 'handL_fingers',
+                isLimb: true,
                 targetTypes: ['breast', 'butt', 'hair']
             });
         }
         if (refs.rightHand) {
-            const { palmOffset, fingerOffset } = getHandVectors(refs.rightHand, true);
+            const hv = getHandVectors(refs.rightHand, true);
             this.colliders.push({
                 type: 'sphere',
                 bone: refs.rightHand,
-                offset: palmOffset,
-                radius: 0.075,
+                offset: hv.palmLocal,
+                worldOffset: hv.palmWorld,
+                radius: 0.062,
                 name: 'handR_palm',
+                isLimb: true,
                 targetTypes: ['breast', 'butt', 'hair']
             });
             this.colliders.push({
@@ -710,38 +771,40 @@ export class JigglePhysicsSystem {
                 bone: refs.rightHand,
                 boneB: refs.rightHand,
                 offset: new THREE.Vector3(0, 0, 0),
-                offsetB: fingerOffset,
-                radius: 0.065,
+                offsetB: hv.fingerLocal,
+                worldOffsetB: hv.fingerWorld,
+                radius: 0.054,
                 name: 'handR_fingers',
+                isLimb: true,
                 targetTypes: ['breast', 'butt', 'hair']
             });
         }
 
         // 7. Pelvis, Caderas y Glúteos (protección para pelo largo)
         if (refs.hips) {
-            // Pelvis central (sólo pelo largo; la ropa/falda se origina en la pelvis y no debe ser expulsada de su ancla)
             this.colliders.push({
                 type: 'sphere',
                 bone: refs.hips,
-                offset: new THREE.Vector3(0, -0.02, 0),
+                offset: new THREE.Vector3(0, 0, 0),
+                worldOffset: new THREE.Vector3(0, -0.02, 0),
                 radius: 0.160,
                 name: 'pelvis',
                 targetTypes: ['hair']
             });
-            // Glúteos / Cadera posterior (sólo pelo largo por detrás)
             this.colliders.push({
                 type: 'sphere',
                 bone: refs.hips,
-                offset: new THREE.Vector3(0, -0.05, -0.085),
+                offset: new THREE.Vector3(0, 0, 0),
+                worldOffset: new THREE.Vector3(0, -0.05, -0.085),
                 radius: 0.150,
                 name: 'glute_back',
                 targetTypes: ['hair']
             });
-            // Abdomen frontal inferior (sólo pelo largo por delante)
             this.colliders.push({
                 type: 'sphere',
                 bone: refs.hips,
-                offset: new THREE.Vector3(0, -0.04, 0.065),
+                offset: new THREE.Vector3(0, 0, 0),
+                worldOffset: new THREE.Vector3(0, -0.04, 0.065),
                 radius: 0.140,
                 name: 'pelvis_front',
                 targetTypes: ['hair']
@@ -973,6 +1036,48 @@ export class JigglePhysicsSystem {
         }
     }
 
+    /** Mantiene el hueso estirado hacia `target` mientras se arrastra con el ratón */
+    setGrabOffset(boneKeyword: string, deltaTarget: THREE.Vector3): void {
+        const lower = boneKeyword.toLowerCase();
+        const isLeft = lower.includes('left') || lower.includes('.l') || lower.includes('_l') || lower.includes('左');
+        const isRight = lower.includes('right') || lower.includes('.r') || lower.includes('_r') || lower.includes('右');
+        const isBreast = lower.includes('breast') || lower.includes('boob') || lower.includes('pecho') || lower.includes('bust') || lower.includes('胸');
+        const isButt = lower.includes('butt') || lower.includes('ass') || lower.includes('glute') || lower.includes('trasero') || lower.includes('shiri') || lower.includes('尻');
+
+        for (const jb of this.bones) {
+            const bName = jb.bone.name.toLowerCase();
+            // Evitar doblar huesos de punta/pezón durante el agarre para no deformar en pico
+            if (bName.includes('nipple') || bName.includes('chikubi') || jb.bone.name.includes('乳首') || jb.bone.name.includes('先') || bName.includes('.001') || bName.includes('.002')) {
+                continue;
+            }
+            let matches = bName.includes(lower) || jb.bone.name.includes(boneKeyword);
+            if (!matches && (isBreast || isButt)) {
+                const targetType = isBreast ? 'breast' : 'butt';
+                if (jb.type === targetType) {
+                    const bIsLeft = bName.includes('left') || bName.includes('.l') || bName.includes('_l') || jb.bone.name.includes('左') || bName.endsWith('l');
+                    const bIsRight = bName.includes('right') || bName.includes('.r') || bName.includes('_r') || jb.bone.name.includes('右') || bName.endsWith('r');
+                    if (isLeft && bIsLeft) matches = true;
+                    else if (isRight && bIsRight) matches = true;
+                    else if (!isLeft && !isRight) matches = true;
+                }
+            }
+            if (matches) {
+                jb.isGrabbed = true;
+                if (!jb.grabTarget) jb.grabTarget = new THREE.Vector3(0, 0, 0);
+                jb.grabTarget.add(deltaTarget);
+                jb.grabTarget.clampScalar(-0.06, 0.06);
+            }
+        }
+    }
+
+    /** Suelta todos los huesos agarrados para que reboten con el resorte */
+    releaseGrab(): void {
+        for (const jb of this.bones) {
+            jb.isGrabbed = false;
+            if (jb.grabTarget) jb.grabTarget.set(0, 0, 0);
+        }
+    }
+
     // Actualizar cada frame
     update(delta: number, rootObject?: THREE.Object3D, time?: number): void {
         if (this.bones.length === 0 || delta <= 0) return;
@@ -1000,21 +1105,74 @@ export class JigglePhysicsSystem {
             this.windZ = Math.cos(time * 1.2) * 0.03;
         }
 
-        // Calcular velocidad del root en espacio mundial (para reaccionar con inercia al baile y traslación de caderas)
-        let worldScale = 1.0;
+        // Calcular escala métrica real y calibrar offsets locales una vez que el <group scale={modelScale}> está activo en escena
         if (rootObject) {
+            rootObject.updateWorldMatrix(true, false);
             rootObject.getWorldPosition(this.tempRootWorldPos);
             rootObject.getWorldScale(_tempScale);
-            worldScale = _tempScale.y || 1.0;
+            const currentRootScale = _tempScale.y || 1.0;
+
+            if (!this.calibratedSceneScale || Math.abs(currentRootScale - this.lastCalibratedRootScale) > 0.01) {
+                this.lastCalibratedRootScale = currentRootScale;
+                this.calibratedSceneScale = true;
+
+                // Medir escala métrica real del avatar en mundo (cadera->cabeza ~0.62m en un avatar de 1.75m)
+                // en lugar de usar _tempScale.y crudo (que vale 0.22 en PMX y encogía los radios de colisión 5 veces)
+                if (this.headRef && this.hipsRef) {
+                    this.headRef.updateWorldMatrix(true, false);
+                    this.hipsRef.updateWorldMatrix(true, false);
+                    const headPos = new THREE.Vector3();
+                    const hipsPos = new THREE.Vector3();
+                    this.headRef.getWorldPosition(headPos);
+                    this.hipsRef.getWorldPosition(hipsPos);
+                    const torsoDist = headPos.distanceTo(hipsPos);
+                    if (torsoDist > 0.15) {
+                        this.metricScale = THREE.MathUtils.clamp(torsoDist / 0.62, 0.72, 1.45);
+                    } else {
+                        this.metricScale = 1.0;
+                    }
+                } else {
+                    this.metricScale = 1.0;
+                }
+
+                // Convertir worldOffset (metros reales) al espacio local exacto de cada hueso con su escala de escena ya aplicada
+                for (const col of this.colliders) {
+                    if (col.worldOffset) {
+                        col.bone.updateWorldMatrix(true, false);
+                        col.bone.getWorldPosition(_tempColPos);
+                        _tempColPos.addScaledVector(col.worldOffset, this.metricScale);
+                        col.offset.copy(col.bone.worldToLocal(_tempColPos.clone()));
+                    }
+                    if (col.worldOffsetB && col.boneB) {
+                        col.boneB.updateWorldMatrix(true, false);
+                        col.boneB.getWorldPosition(_tempColPos);
+                        _tempColPos.addScaledVector(col.worldOffsetB, this.metricScale);
+                        if (!col.offsetB) col.offsetB = new THREE.Vector3();
+                        col.offsetB.copy(col.boneB.worldToLocal(_tempColPos.clone()));
+                    }
+                }
+
+                // Recalibrar tipOffset de cada hueso jiggle con la escala real de escena (crítico para PMX scale=0.22)
+                for (const jb of this.bones) {
+                    const recal = computeTipOffset(jb.bone, jb.type, this.metricScale);
+                    jb.tipOffset.copy(recal.tipOffset);
+                    jb.baseLocalDir.copy(recal.baseLocalDir);
+                    jb.particleRadius = recal.particleRadius;
+                }
+            }
+
             this.rootVelocity.subVectors(this.tempRootWorldPos, this.lastRootPosition);
             this.rootVelocity.multiplyScalar(1 / (delta > 0.0001 ? delta : 0.016));
             this.lastRootPosition.copy(this.tempRootWorldPos);
         }
+        const metricScale = this.metricScale;
 
         const globalSettings = this.settings;
 
         for (const jb of this.bones) {
-            const { stiffness, damping, gravity, intensity } = jb.settings || globalSettings;
+            const baseSettings = jb.settings || globalSettings;
+            const { stiffness, damping, gravity } = baseSettings;
+            const intensity = jb.type === 'butt' ? baseSettings.intensity * 1.45 : baseSettings.intensity;
             const isMass = jb.type === 'breast' || jb.type === 'butt';
 
             if (!jb.offset) jb.offset = new THREE.Euler(0, 0, 0);
@@ -1027,10 +1185,13 @@ export class JigglePhysicsSystem {
 
             const targetRot = new THREE.Euler().setFromQuaternion(restQ);
 
-            // 1. Spring sobre el OFFSET (no sobre bone.rotation del mixer)
-            jb.velocity.x += -jb.offset.x * stiffness * 25 * intensity;
-            jb.velocity.y += -jb.offset.y * stiffness * 25 * intensity;
-            jb.velocity.z += -jb.offset.z * stiffness * 25 * intensity;
+            // 1. Spring sobre el OFFSET (si está agarrado, tira hacia grabTarget en lugar de 0)
+            const gx = jb.isGrabbed && jb.grabTarget ? jb.grabTarget.x : 0;
+            const gy = jb.isGrabbed && jb.grabTarget ? jb.grabTarget.y : 0;
+            const gz = jb.isGrabbed && jb.grabTarget ? jb.grabTarget.z : 0;
+            jb.velocity.x += (gx - jb.offset.x) * stiffness * 25 * intensity;
+            jb.velocity.y += (gy - jb.offset.y) * stiffness * 25 * intensity;
+            jb.velocity.z += (gz - jb.offset.z) * stiffness * 25 * intensity;
 
             // 2. Gravedad desde la pose de REPOSO (si usas la pose ya jigglada, no para nunca)
             jb.bone.updateWorldMatrix(true, false);
@@ -1082,8 +1243,8 @@ export class JigglePhysicsSystem {
                     const angInertiaScale = isMass ? 0.22 : 0.012;
                     const linInertiaScale = isMass ? 0.28 : 0.015;
                     const inertiaGain = isMass ? 55 : 14;
-                    const angDead = isMass ? 0.12 : 0.008;
-                    const linDead = isMass ? 0.25 : 0.004;
+                    const angDead = isMass ? 0.015 : 0.008;
+                    const linDead = isMass ? 0.025 : 0.004;
 
                     const angVelSq = _tempParentAngVel.lengthSq();
                     if (angVelSq > angDead) {
@@ -1160,6 +1321,8 @@ export class JigglePhysicsSystem {
                 _tempMid.addVectors(_tempOrigin, _tempTip).multiplyScalar(0.5);
 
                 let collided = false;
+                let hitByLimb = false;
+                let maxLimbPenetration = 0;
                 _tempColliderNormal.set(0, 0, 0);
                 let maxContactVelocity: THREE.Vector3 | null = null;
                 let maxContactSpeedSq = 0;
@@ -1175,10 +1338,12 @@ export class JigglePhysicsSystem {
                     // Filtrar si este collider aplica al tipo de hueso
                     if (!col.targetTypes.includes('all') && !col.targetTypes.includes(jb.type as any)) continue;
 
-                    const effectiveRadius = col.radius * worldScale;
-                    const effectiveParticleRadius = jb.particleRadius * worldScale;
+                    const effectiveRadius = col.radius * metricScale;
+                    const effectiveParticleRadius = jb.particleRadius * metricScale;
                     const minDist = effectiveRadius + effectiveParticleRadius;
                     const minDistSq = minDist * minDist;
+                    let colHit = false;
+                    let colPen = 0;
 
                     if (col.type === 'sphere') {
                         col.bone.updateWorldMatrix(true, false);
@@ -1191,10 +1356,12 @@ export class JigglePhysicsSystem {
 
                         if (distSq < minDistSq) {
                             const dist = Math.sqrt(distSq);
+                            colPen = Math.max(colPen, minDist - dist);
                             const normal = dist > 0.0001 ? _tempToTip.divideScalar(dist) : _tempFallbackNormal.set(0, 0, 1);
                             _tempPushedTip.copy(_tempColliderCenter).addScaledVector(normal, minDist);
                             _tempColliderNormal.copy(normal);
                             collided = true;
+                            colHit = true;
                         }
 
                         // 2. Test de Punto Medio (Anti-Bridging: impide que el medio del hueso atraviese el cuerpo)
@@ -1204,17 +1371,11 @@ export class JigglePhysicsSystem {
                             const midDist = Math.sqrt(midDistSq);
                             const midNormal = midDist > 0.0001 ? _tempToMid.divideScalar(midDist) : _tempFallbackNormal.set(0, 0, 1);
                             const midPen = minDist - midDist;
+                            colPen = Math.max(colPen, midPen);
                             _tempPushedTip.addScaledVector(midNormal, midPen * 1.2);
                             _tempColliderNormal.copy(midNormal);
                             collided = true;
-                        }
-
-                        if (collided && col.velocity) {
-                            const spd = col.velocity.lengthSq();
-                            if (spd > maxContactSpeedSq) {
-                                maxContactSpeedSq = spd;
-                                maxContactVelocity = col.velocity;
-                            }
+                            colHit = true;
                         }
                     } else if (col.type === 'capsule' && col.boneB) {
                         col.bone.updateWorldMatrix(true, false);
@@ -1242,10 +1403,12 @@ export class JigglePhysicsSystem {
 
                         if (distSq < minDistSq) {
                             const dist = Math.sqrt(distSq);
+                            colPen = Math.max(colPen, minDist - dist);
                             const normal = dist > 0.0001 ? _tempToTip.divideScalar(dist) : _tempFallbackNormal.set(0, 1, 0);
                             _tempPushedTip.copy(_tempClosest).addScaledVector(normal, minDist);
                             _tempColliderNormal.copy(normal);
                             collided = true;
+                            colHit = true;
                         }
 
                         // 2. Test de Punto Medio contra cápsula (Anti-Bridging)
@@ -1263,18 +1426,43 @@ export class JigglePhysicsSystem {
                             const midDist = Math.sqrt(midDistSq);
                             const midNormal = midDist > 0.0001 ? _tempToMid.divideScalar(midDist) : _tempFallbackNormal.set(0, 1, 0);
                             const midPen = minDist - midDist;
+                            colPen = Math.max(colPen, midPen);
                             _tempPushedTip.addScaledVector(midNormal, midPen * 1.2);
                             _tempColliderNormal.copy(midNormal);
                             collided = true;
+                            colHit = true;
                         }
+                    }
 
-                        if (collided && col.velocity) {
+                    if (colHit) {
+                        if (col.isLimb) {
+                            hitByLimb = true;
+                            if (colPen > maxLimbPenetration) maxLimbPenetration = colPen;
+                        }
+                        if (col.velocity) {
                             const spd = col.velocity.lengthSq();
                             if (spd > maxContactSpeedSq) {
                                 maxContactSpeedSq = spd;
                                 maxContactVelocity = col.velocity;
                             }
                         }
+                    }
+                }
+
+                // Compresión suave en pechos al ser presionados por las manos/antebrazos durante animaciones
+                if (jb.type === 'breast' && !jb.bone.userData?.dragStartPos) {
+                    if (!jb.baseScale) jb.baseScale = jb.bone.scale.clone();
+                    if (hitByLimb && maxLimbPenetration > 0.001) {
+                        const press = Math.min(maxLimbPenetration / (0.055 * metricScale), 1.0);
+                        const sqZ = jb.baseScale.z * (1.0 - press * 0.11);
+                        const bgXY = 1.0 + press * 0.055;
+                        jb.bone.scale.set(
+                            THREE.MathUtils.lerp(jb.bone.scale.x, jb.baseScale.x * bgXY, 0.38),
+                            THREE.MathUtils.lerp(jb.bone.scale.y, jb.baseScale.y * bgXY, 0.38),
+                            THREE.MathUtils.lerp(jb.bone.scale.z, sqZ, 0.38)
+                        );
+                    } else if (jb.baseScale) {
+                        jb.bone.scale.lerp(jb.baseScale, 0.18);
                     }
                 }
 
@@ -1306,61 +1494,64 @@ export class JigglePhysicsSystem {
                             localTargetQuat = _tempNewWorldQuat;
                         }
 
-                        // Slerp suave y adaptado: más ágil y firme para pechos/glúteos (0.88) para no ser atravesados por manos
-                        const slerpFactor = (jb.type === 'breast' || jb.type === 'butt') ? 0.88 : 0.75;
+                        // Slerp ágil cuando una mano/brazo empuja pecho o aparta mechones de pelo
+                        const slerpFactor = hitByLimb
+                            ? (jb.type === 'breast' ? 0.86 : 0.84)
+                            : ((jb.type === 'breast' || jb.type === 'butt') ? 0.88 : 0.75);
                         jb.bone.quaternion.slerp(localTargetQuat, slerpFactor);
 
-                        // Sincronizar rotation desde quaternion para que Three.js no descarte la colisión en el frame
-                        jb.bone.rotation.setFromQuaternion(jb.bone.quaternion);
+                        // Permitir mayor apertura angular cuando la mano/antebrazo empuja activamente el pecho o aparta el pelo
+                        const effectiveLimitAngle = hitByLimb
+                            ? (jb.type === 'breast' ? Math.max(limitAngle, Math.PI / 6.0) : jb.type === 'hair' ? Math.max(limitAngle, Math.PI / 3.0) : limitAngle)
+                            : limitAngle;
 
-                        // Re-clamp estricto post-colisión: el hueso NUNCA debe exceder limitAngle de su pose base animada
-                        jb.bone.rotation.x = THREE.MathUtils.clamp(
-                            jb.bone.rotation.x,
-                            targetRot.x - limitAngle,
-                            targetRot.x + limitAngle
-                        );
-                        jb.bone.rotation.y = THREE.MathUtils.clamp(
-                            jb.bone.rotation.y,
-                            targetRot.y - limitAngle,
-                            targetRot.y + limitAngle
-                        );
-                        jb.bone.rotation.z = THREE.MathUtils.clamp(
-                            jb.bone.rotation.z,
-                            targetRot.z - limitAngle,
-                            targetRot.z + limitAngle
-                        );
-                        jb.bone.quaternion.setFromEuler(jb.bone.rotation);
+                        // Clamping angular en espacio de cuaterniones (evita saltos de 180° por Gimbal Lock en Euler)
+                        if (
+                            !Number.isFinite(jb.bone.quaternion.x) ||
+                            !Number.isFinite(jb.bone.quaternion.y) ||
+                            !Number.isFinite(jb.bone.quaternion.z) ||
+                            !Number.isFinite(jb.bone.quaternion.w)
+                        ) {
+                            jb.bone.quaternion.copy(restQ);
+                        } else {
+                            jb.bone.quaternion.normalize();
+                            const angleFromRest = restQ.angleTo(jb.bone.quaternion);
+                            if (angleFromRest > effectiveLimitAngle && angleFromRest > 0.0001) {
+                                jb.bone.quaternion.copy(restQ).slerp(jb.bone.quaternion, effectiveLimitAngle / angleFromRest).normalize();
+                            }
+                        }
+                        jb.bone.rotation.setFromQuaternion(jb.bone.quaternion);
 
                         // Amortiguar velocidad en la dirección de la colisión
                         const velDot = jb.velocity.dot(_tempColliderNormal);
                         if (velDot < 0) {
                             jb.velocity.sub(_tempColliderNormal.multiplyScalar(velDot * 1.3));
                         }
-                        if (jb.type === 'hair') {
+                        if (jb.type === 'hair' && !hitByLimb) {
                             jb.velocity.multiplyScalar(0.85);
                         }
 
                         // ── EFECTO DE CONTACTO Y REBOTE DINÁMICO DE MANOS / BRAZOS ──
-                        // Al ser tocados o rozados por manos/brazos, transferir impulso físico para que tiemblen y reboten elásticamente
                         if (jb.type === 'breast' || jb.type === 'butt') {
-                            _tempBrushImpulse.copy(_tempColliderNormal).multiplyScalar(0.08);
+                            _tempBrushImpulse.copy(_tempColliderNormal).multiplyScalar(hitByLimb ? 0.13 : 0.08);
                             if (maxContactVelocity && maxContactSpeedSq > 0.001) {
-                                _tempBrushImpulse.addScaledVector(maxContactVelocity, 0.05);
+                                _tempBrushImpulse.addScaledVector(maxContactVelocity, hitByLimb ? 0.08 : 0.05);
                             }
                             _tempBrushImpulse.clampLength(0, 1.8);
                             _tempLocalBrushImpulse.copy(_tempBrushImpulse).applyQuaternion(_tempBoneWorldQuat.clone().invert());
-                            jb.velocity.x += _tempLocalBrushImpulse.x * 40;
-                            jb.velocity.y += _tempLocalBrushImpulse.y * 40;
-                            jb.velocity.z += _tempLocalBrushImpulse.z * 40;
-                        } else if (maxContactVelocity && maxContactSpeedSq > 0.002) {
-                            _tempBrushImpulse.copy(maxContactVelocity).multiplyScalar(0.040);
-                            _tempBrushImpulse.addScaledVector(_tempColliderNormal, 0.030);
-                            _tempBrushImpulse.clampLength(0, 0.85);
+                            jb.velocity.x += _tempLocalBrushImpulse.x * 38;
+                            jb.velocity.y += _tempLocalBrushImpulse.y * 38;
+                            jb.velocity.z += _tempLocalBrushImpulse.z * 38;
+                        } else if (hitByLimb || (maxContactVelocity && maxContactSpeedSq > 0.002)) {
+                            _tempBrushImpulse.set(0, 0, 0);
+                            if (maxContactVelocity) _tempBrushImpulse.addScaledVector(maxContactVelocity, 0.055);
+                            _tempBrushImpulse.addScaledVector(_tempColliderNormal, hitByLimb ? 0.065 : 0.030);
+                            _tempBrushImpulse.clampLength(0, 1.1);
 
                             _tempLocalBrushImpulse.copy(_tempBrushImpulse).applyQuaternion(_tempBoneWorldQuat.clone().invert());
-                            jb.velocity.x += _tempLocalBrushImpulse.x * 32;
-                            jb.velocity.y += _tempLocalBrushImpulse.y * 32;
-                            jb.velocity.z += _tempLocalBrushImpulse.z * 32;
+                            jb.velocity.x += _tempLocalBrushImpulse.x * 34;
+                            jb.velocity.y += _tempLocalBrushImpulse.y * 34;
+                            jb.velocity.z += _tempLocalBrushImpulse.z * 34;
                         }
                     }
                 }

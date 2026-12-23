@@ -10,6 +10,7 @@
  */
 
 import * as THREE from 'three';
+import { type ConsciousMoveCommand, resolveToIKCommand, resolveToProceduralAction } from './consciousMovements';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // TIPOS PÚBLICOS
@@ -216,13 +217,29 @@ export class IKController {
     private actionListener: ((e: Event) => void) | null = null;
     private jointListener: ((e: Event) => void) | null = null;
     private handPoseListener: ((e: Event) => void) | null = null;
+    private consciousListener: ((e: Event) => void) | null = null;
+
+    // ── Altura de cadera (agacharse / saltar a voluntad) ──────────────────────
+    private hipsOriginalY: number | null = null;
+    private hipsTargetHeightOffset: number = 0;
+    private hipsCurrentHeightOffset: number = 0;
+    private jumpTimer: number = 0;
+    private jumpDuration: number = 0.65;
+    private jumpPeakHeight: number = 0.4;
 
     private HAND_POSES: Record<string, Record<string, number>> = {
-        RELAX: { index: 0.1, middle: 0.1, ring: 0.1, pinky: 0.1, thumb: 0.1 },
-        FIST:  { index: 1.0, middle: 1.0, ring: 1.0, pinky: 1.0, thumb: 1.0 },
-        POINT: { index: 0.0, middle: 1.0, ring: 1.0, pinky: 1.0, thumb: 1.0 },
-        OPEN:  { index: -0.2, middle: -0.2, ring: -0.2, pinky: -0.2, thumb: -0.2 },
-        PINCH: { index: 0.9, middle: 0.3, ring: 0.3, pinky: 0.3, thumb: 0.9 },
+        RELAX:         { index: 0.1,  middle: 0.1,  ring: 0.1,  pinky: 0.1,  thumb: 0.1 },
+        FIST:          { index: 1.0,  middle: 1.0,  ring: 1.0,  pinky: 1.0,  thumb: 1.0 },
+        POINT:         { index: 0.0,  middle: 1.0,  ring: 1.0,  pinky: 1.0,  thumb: 0.85 },
+        OPEN:          { index: -0.15, middle: -0.15, ring: -0.15, pinky: -0.15, thumb: -0.15 },
+        PINCH:         { index: 0.9,  middle: 0.3,  ring: 0.3,  pinky: 0.3,  thumb: 0.9 },
+        PEACE:         { index: -0.1, middle: -0.1, ring: 1.0,  pinky: 1.0,  thumb: 0.9 },
+        MIDDLE_FINGER: { index: 1.0,  middle: -0.15, ring: 1.0, pinky: 1.0,  thumb: 0.9 },
+        THUMBS_UP:     { index: 1.0,  middle: 1.0,  ring: 1.0,  pinky: 1.0,  thumb: -0.2 },
+        GUN:           { index: -0.1, middle: 1.0,  ring: 1.0,  pinky: 1.0,  thumb: -0.15 },
+        ROCK:          { index: -0.1, middle: 1.0,  ring: 1.0,  pinky: -0.1, thumb: 0.8 },
+        OK:            { index: 0.95, middle: -0.1, ring: -0.1, pinky: -0.1, thumb: 0.85 },
+        FINGER_HEART:  { index: 0.85, middle: 1.0,  ring: 1.0,  pinky: 1.0,  thumb: 0.8 },
     };
 
     constructor(settings?: Partial<IKSettings>) {
@@ -270,7 +287,13 @@ export class IKController {
             const bone = child as THREE.Bone;
             const name = bone.name.toLowerCase();
 
-            if (name.includes('f_index') || name.includes('f_middle') || name.includes('f_ring') || name.includes('f_pinky') || name.includes('thumb')) {
+            const isFingerBone =
+                name.includes('f_index') || name.includes('f_middle') || name.includes('f_ring') || name.includes('f_pinky') ||
+                name.includes('thumb') || name.includes('index') || name.includes('middle') || name.includes('ring') ||
+                name.includes('pinky') || name.includes('little') ||
+                bone.name.includes('親指') || bone.name.includes('人指') || bone.name.includes('中指') ||
+                bone.name.includes('薬指') || bone.name.includes('小指');
+            if (isFingerBone && !name.includes('toe') && !bone.name.includes('足')) {
                 this.fingerBones.set(bone.name, bone);
                 this.fingerBones.set(name, bone);
             }
@@ -425,6 +448,7 @@ export class IKController {
             if (this.actionListener) window.removeEventListener('aiko-action', this.actionListener);
             if (this.jointListener) window.removeEventListener('aiko-studio-joint', this.jointListener);
             if (this.handPoseListener) window.removeEventListener('aiko-hand-pose', this.handPoseListener);
+            if (this.consciousListener) window.removeEventListener('nova-conscious-move', this.consciousListener);
 
             this.movementListener = (e: Event) => {
                 const { limb, target } = (e as CustomEvent<{ limb: LimbType; target: LimbTarget }>).detail;
@@ -448,12 +472,22 @@ export class IKController {
 
             this.handPoseListener = (e: Event) => {
                 const { side, pose } = (e as CustomEvent<{ side: 'LEFT' | 'RIGHT' | 'BOTH'; pose: string }>).detail;
-                console.log(`🖐️ [IKController] aiko-hand-pose recibido → ${side} : ${pose}`);
+                const upperPose = pose.toUpperCase();
+                console.log(`🖐️ [IKController] aiko-hand-pose recibido → ${side} : ${upperPose}`);
+                const isExpressivePose = upperPose !== 'RELAX' && upperPose !== 'NEUTRAL';
                 if (side === 'LEFT' || side === 'BOTH') {
-                    this.leftHandPose = pose.toUpperCase();
+                    this.leftHandPose = upperPose;
+                    if (isExpressivePose) {
+                        this.setJointAngle('leftArmX', deg(50));
+                        this.setJointAngle('leftElbow', deg(95));
+                    }
                 }
                 if (side === 'RIGHT' || side === 'BOTH') {
-                    this.rightHandPose = pose.toUpperCase();
+                    this.rightHandPose = upperPose;
+                    if (isExpressivePose) {
+                        this.setJointAngle('rightArmX', deg(50));
+                        this.setJointAngle('rightElbow', deg(95));
+                    }
                 }
             };
 
@@ -461,6 +495,36 @@ export class IKController {
             window.addEventListener('aiko-action', this.actionListener);
             window.addEventListener('aiko-studio-joint', this.jointListener);
             window.addEventListener('aiko-hand-pose', this.handPoseListener);
+
+            // ── Movimiento consciente fino (conciencia corporal de Nova) ──────
+            this.consciousListener = (e: Event) => {
+                const cmd = (e as CustomEvent<ConsciousMoveCommand>).detail;
+                console.log(`🧠 [IKController] nova-conscious-move → ${cmd.body_part} : ${cmd.movement} (intensity=${cmd.intensity ?? 0.7})`);
+
+                // 1. Intentar resolución como acción procedural animada (nod, shake, shrug, wave)
+                const proceduralAction = resolveToProceduralAction(cmd);
+                if (proceduralAction) {
+                    window.dispatchEvent(new CustomEvent('aiko-play-procedural', { detail: { action: proceduralAction } }));
+                }
+
+                // 2. Intentar resolución como pose IK de articulación
+                const ikCmd = resolveToIKCommand(cmd);
+                if (ikCmd) {
+                    this.setLimbTarget(ikCmd.limb as any, ikCmd.target as any);
+                    // Auto-retorno a neutral para movimientos transitorios
+                    const durationMs = cmd.duration_ms ?? 1800;
+                    setTimeout(() => {
+                        // Solo reseteamos el limb si no es una pose "permanente" (shrug/raise de hombros sí retorna)
+                        if (cmd.movement !== 'neutral') {
+                            this.setLimbTarget(ikCmd.limb as any, 'NEUTRAL' as any);
+                        }
+                    }, durationMs);
+                }
+
+                // 3. Morphs (cejas, ojos) → se manejan en AvatarViewer3D via nova-conscious-move
+                // El evento se propaga a AvatarViewer3D directamente, no hay nada más que hacer aquí.
+            };
+            window.addEventListener('nova-conscious-move', this.consciousListener);
         }
     }
 
@@ -480,6 +544,39 @@ export class IKController {
             case 'LEFT_ARM':
             case 'RIGHT_ARM':
             case 'BOTH_ARMS': {
+                if (this.isPMXArmRig()) {
+                    // Mapeo limpio para modelos PMX: FORWARD/CHEST/FACE/UP/WAVE llevan el brazo hacia ADELANTE/ARRIBA
+                    const pmxMap: Record<string, { arm: number; elbow: number }> = {
+                        FORWARD:   { arm: 50,  elbow: 85 },
+                        CHEST:     { arm: 45,  elbow: 95 },
+                        FACE:      { arm: 60,  elbow: 100 },
+                        UP:        { arm: 145, elbow: 15 },
+                        WAVE:      { arm: 120, elbow: 45 },
+                        CELEBRATE: { arm: 155, elbow: 10 },
+                        REST:      { arm: 0,   elbow: 0  },
+                        NEUTRAL:   { arm: 0,   elbow: 0  },
+                    };
+                    const cfg = pmxMap[tStr] || pmxMap.FORWARD;
+                    if (limb === 'RIGHT_ARM' || limb === 'BOTH_ARMS') {
+                        if (tStr === 'REST' || tStr === 'NEUTRAL') {
+                            this.rightArm.active = false;
+                            this.rightForeArm.active = false;
+                        } else {
+                            this.setJointAngle('rightArmX', deg(cfg.arm));
+                            this.setJointAngle('rightElbow', deg(cfg.elbow));
+                        }
+                    }
+                    if (limb === 'LEFT_ARM' || limb === 'BOTH_ARMS') {
+                        if (tStr === 'REST' || tStr === 'NEUTRAL') {
+                            this.leftArm.active = false;
+                            this.leftForeArm.active = false;
+                        } else {
+                            this.setJointAngle('leftArmX', deg(cfg.arm));
+                            this.setJointAngle('leftElbow', deg(cfg.elbow));
+                        }
+                    }
+                    break;
+                }
                 const preset = ARM_POSES_RIGHT[tStr] || ARM_POSES_RIGHT.REST;
                 if (limb === 'RIGHT_ARM' || limb === 'BOTH_ARMS') {
                     this.rightArm.targetRot.copy(preset);
@@ -494,6 +591,18 @@ export class IKController {
             case 'LEFT_FOREARM':
             case 'RIGHT_FOREARM':
             case 'BOTH_FOREARMS': {
+                if (this.isPMXArmRig()) {
+                    const bendDeg = (tStr === 'BEND' || tStr === 'UP' || tStr === 'CHEST' || tStr === 'FACE') ? 95 : 0;
+                    if (limb === 'RIGHT_FOREARM' || limb === 'BOTH_FOREARMS') {
+                        if (bendDeg === 0) this.rightForeArm.active = false;
+                        else this.setJointAngle('rightElbow', deg(bendDeg));
+                    }
+                    if (limb === 'LEFT_FOREARM' || limb === 'BOTH_FOREARMS') {
+                        if (bendDeg === 0) this.leftForeArm.active = false;
+                        else this.setJointAngle('leftElbow', deg(bendDeg));
+                    }
+                    break;
+                }
                 // VRM/Mixamo se dobla en el eje Y, Rigify en el eje Z
                 const preset = this.isVRMModel
                     ? (tStr === 'BEND' ? new THREE.Euler(0, deg(90), 0) : new THREE.Euler(0, 0, 0))
@@ -564,6 +673,10 @@ export class IKController {
 
     resetAllLimbs(): void {
         if (!this.fullBodyReady) return;
+        this.leftHandPose = 'RELAX';
+        this.rightHandPose = 'RELAX';
+        this.hipsTargetHeightOffset = 0;
+        this.jumpTimer = 0;
         this.leftArm.targetRot.copy(this.leftArm.originalRot);
         this.leftArm.active = false;
         this.rightArm.targetRot.copy(this.rightArm.originalRot);
@@ -584,30 +697,94 @@ export class IKController {
         this.leftLeg.active = false;
         this.rightLeg.targetRot.set(0, 0, 0);
         this.rightLeg.active = false;
+        this.hipsTargetHeightOffset = 0;
+        this.jumpTimer = 0;
+    }
+
+    private isPMXArmRig(): boolean {
+        return !!(
+            this.rightArm.bone?.name.includes('右') ||
+            this.leftArm.bone?.name.includes('左') ||
+            this.rightForeArm.bone?.name.includes('右') ||
+            this.leftForeArm.bone?.name.includes('左')
+        );
     }
 
     /**
-     * Permite ajustar un ángulo articular de forma directa para calibración manual
+     * Permite ajustar cualquier ángulo articular o altura de cadera (saltar/agacharse) a voluntad
      */
     setJointAngle(joint: string, angleRad: number): void {
         if (!this.fullBodyReady) return;
+        const isPMX = this.isPMXArmRig();
         switch (joint) {
-            case 'leftArmX': this.leftArm.targetRot.x = angleRad; break;
-            case 'leftArmZ': this.leftArm.targetRot.z = angleRad; break;
-            case 'rightArmX': this.rightArm.targetRot.x = angleRad; break;
-            case 'rightArmZ': this.rightArm.targetRot.z = angleRad; break;
-            case 'leftElbow': 
-                if (this.isVRMModel) this.leftForeArm.targetRot.set(0, -angleRad, 0);
-                else this.leftForeArm.targetRot.set(0, 0, -angleRad); 
+            case 'headX': this.headPose.targetRot.x = angleRad; this.headPose.active = true; break;
+            case 'headY': this.headPose.targetRot.y = angleRad; this.headPose.active = true; break;
+            case 'headZ': this.headPose.targetRot.z = angleRad; this.headPose.active = true; break;
+            case 'leftArmX':
+                if (isPMX) {
+                    // En PMX (A-pose mirando +Z): +angleRad lleva el brazo izquierdo hacia ADELANTE (-Y) y ARRIBA (+Z)
+                    const degVal = THREE.MathUtils.radToDeg(angleRad);
+                    const forwardRad = deg(Math.min(Math.max(degVal, -40), 75));
+                    const liftRad = deg(Math.max(0, degVal - 25) * 0.75);
+                    this.leftArm.targetRot.set(0, -forwardRad, liftRad);
+                } else {
+                    this.leftArm.targetRot.x = angleRad;
+                }
+                this.leftArm.active = true;
                 break;
-            case 'rightElbow': 
-                if (this.isVRMModel) this.rightForeArm.targetRot.set(0, angleRad, 0);
-                else this.rightForeArm.targetRot.set(0, 0, angleRad); 
+            case 'leftArmY': this.leftArm.targetRot.y = angleRad; this.leftArm.active = true; break;
+            case 'leftArmZ': this.leftArm.targetRot.z = angleRad; this.leftArm.active = true; break;
+            case 'rightArmX':
+                if (isPMX) {
+                    // En PMX (A-pose mirando +Z): +angleRad lleva el brazo derecho hacia ADELANTE (+Y) y ARRIBA (-Z)
+                    const degVal = THREE.MathUtils.radToDeg(angleRad);
+                    const forwardRad = deg(Math.min(Math.max(degVal, -40), 75));
+                    const liftRad = deg(Math.max(0, degVal - 25) * 0.75);
+                    this.rightArm.targetRot.set(0, forwardRad, -liftRad);
+                } else {
+                    this.rightArm.targetRot.x = angleRad;
+                }
+                this.rightArm.active = true;
+                break;
+            case 'rightArmY': this.rightArm.targetRot.y = angleRad; this.rightArm.active = true; break;
+            case 'rightArmZ': this.rightArm.targetRot.z = angleRad; this.rightArm.active = true; break;
+            case 'leftElbow':
+            case 'leftForeArmZ':
+                // En PMX flexionar codo hacia adelante (-Y) y ligeramente arriba (+Z)
+                if (isPMX) this.leftForeArm.targetRot.set(0, -angleRad, angleRad * 0.35);
+                else if (this.isVRMModel) this.leftForeArm.targetRot.set(0, -angleRad, 0);
+                else this.leftForeArm.targetRot.set(0, 0, -angleRad);
+                this.leftForeArm.active = true;
+                break;
+            case 'rightElbow':
+            case 'rightForeArmZ':
+                // En PMX flexionar codo hacia adelante (+Y) y ligeramente arriba (-Z)
+                if (isPMX) this.rightForeArm.targetRot.set(0, angleRad, -angleRad * 0.35);
+                else if (this.isVRMModel) this.rightForeArm.targetRot.set(0, angleRad, 0);
+                else this.rightForeArm.targetRot.set(0, 0, angleRad);
+                this.rightForeArm.active = true;
                 break;
             case 'torsoX': this.torso.targetRot.x = angleRad; this.torso.active = true; break;
             case 'torsoY': this.torso.targetRot.y = angleRad; this.torso.active = true; break;
+            case 'torsoZ': this.torso.targetRot.z = angleRad; this.torso.active = true; break;
+            case 'hipsX': this.hips.targetRot.x = angleRad; this.hips.active = true; break;
+            case 'hipsY': this.hips.targetRot.y = angleRad; this.hips.active = true; break;
             case 'hipsZ': this.hips.targetRot.z = angleRad; this.hips.active = true; break;
-            case 'leftLegZ': this.leftLeg.targetRot.z = THREE.MathUtils.clamp(angleRad * 0.04, deg(-1.5), deg(2.2)); this.leftLeg.active = true; break; // Aún más sutil (máximo 2.2 grados)
+            case 'hipsHeight': {
+                // Valor recibido en "grados" convertidos a cm: ej. -35 => -0.35m (agacharse), +45 => salto de 0.45m
+                const cm = THREE.MathUtils.radToDeg(angleRad);
+                if (cm > 10) {
+                    this.jumpPeakHeight = THREE.MathUtils.clamp(cm / 100, 0.15, 0.65);
+                    this.jumpTimer = this.jumpDuration;
+                    this.hipsTargetHeightOffset = 0;
+                } else {
+                    this.hipsTargetHeightOffset = THREE.MathUtils.clamp(cm / 100, -0.55, 0.1);
+                }
+                break;
+            }
+            case 'leftLegX': this.leftLeg.targetRot.x = THREE.MathUtils.clamp(angleRad, deg(-45), deg(75)); this.leftLeg.active = true; this.leftLegTimer = this.LEG_AUTO_RETURN_DELAY; break;
+            case 'rightLegX': this.rightLeg.targetRot.x = THREE.MathUtils.clamp(angleRad, deg(-45), deg(75)); this.rightLeg.active = true; this.rightLegTimer = this.LEG_AUTO_RETURN_DELAY; break;
+            case 'leftLegZ': this.leftLeg.targetRot.z = THREE.MathUtils.clamp(angleRad * 0.04, deg(-1.5), deg(2.2)); this.leftLeg.active = true; break;
             case 'rightLegZ': this.rightLeg.targetRot.z = THREE.MathUtils.clamp(angleRad * 0.04, deg(-2.2), deg(1.5)); this.rightLeg.active = true; break;
             case 'leftFingers': this.applyFingerBends('L', { index: angleRad, middle: angleRad, ring: angleRad, pinky: angleRad, thumb: angleRad }); break;
             case 'rightFingers': this.applyFingerBends('R', { index: angleRad, middle: angleRad, ring: angleRad, pinky: angleRad, thumb: angleRad }); break;
@@ -665,13 +842,29 @@ export class IKController {
 
     private applyFingerBends(side: string, bends: Record<string, number>): void {
         const fingerNames = ['f_index', 'f_middle', 'f_ring', 'f_pinky', 'thumb'];
+        const jpSide = side === 'L' ? '左' : '右';
+        const jpFingerMap: Record<string, string> = {
+            thumb: '親指',
+            index: '人指',
+            middle: '中指',
+            ring: '薬指',
+            pinky: '小指'
+        };
+        const fullWidthNums = ['０', '１', '２', '３'];
+
         fingerNames.forEach(f => {
             const shortName = f.replace('f_', ''); // index, middle, ring, pinky, thumb
             const vrmName = shortName === 'pinky' ? 'little' : shortName;
+            const jpFinger = jpFingerMap[shortName] || '';
             const val = bends[shortName] || 0;
 
             for (let i = 1; i <= 3; i++) {
+                const pmxIdx = shortName === 'thumb' ? i - 1 : i;
                 const formats = [
+                    // PMX / MMD japonés (full-width y half-width)
+                    `${jpSide}${jpFinger}${fullWidthNums[pmxIdx]}`,
+                    `${jpSide}${jpFinger}${pmxIdx}`,
+
                     `${f}.0${i}.${side}`,
                     `${f}_0${i}_${side.toLowerCase()}`,
                     `def-${f}.0${i}.${side}`,
@@ -691,16 +884,17 @@ export class IKController {
                     const bone = this.fingerBones.get(format.toLowerCase()) || this.fingerBones.get(format);
                     if (bone) {
                         const isVRMBone = format.toLowerCase().includes('j_bip');
+                        const isPMXBone = format.startsWith('左') || format.startsWith('右');
                         if (f === 'thumb') {
-                            if (isVRMBone) {
+                            if (isVRMBone || isPMXBone) {
                                 bone.rotation.z = (side === 'L' ? -1 : 1) * val * THREE.MathUtils.degToRad(35);
                             } else {
                                 bone.rotation.x = val * THREE.MathUtils.degToRad(35);
                                 bone.rotation.y = (side === 'L' ? -1 : 1) * val * THREE.MathUtils.degToRad(25);
                             }
                         } else {
-                            if (isVRMBone) {
-                                // En VRM los dedos se flexionan principalmente en el eje Z (invertido según el lado)
+                            if (isVRMBone || isPMXBone) {
+                                // En VRM y PMX los dedos se flexionan principalmente en el eje Z (invertido según el lado)
                                 bone.rotation.z = (side === 'L' ? -1 : 1) * val * THREE.MathUtils.degToRad(70);
                             } else {
                                 // En Rigify y Mixamo se flexionan en el eje X
@@ -745,7 +939,7 @@ export class IKController {
         this.danceTime = time;
     }
 
-    update(delta: number, skipLimbs: boolean = false): void {
+    update(delta: number, skipLimbs: boolean = false, skipHands: boolean = false): void {
         this.idleTime += delta;
 
         // ── GUARD: No actualizar cabeza/cuello hasta que el Idle esté estabilizado ─────────────────
@@ -757,6 +951,43 @@ export class IKController {
                 this.recalibrateBindPose();
             } else {
                 return;
+            }
+        }
+
+        // 🔒 MODO ANIMACIÓN EXTERNA (VMD): Cero mezcla con extremidades, cadera ni dedos.
+        // Las animaciones VMD traen su propia coreografía de cuerpo y dedos.
+        if (skipHands) {
+            this.consciousPoseWeight = 0;
+            if (this.thinkingActive) {
+                this.updateThinking(delta);
+                return;
+            }
+            if (this.lookTarget.enabled) {
+                this.updateHeadLookAt(delta);
+                this.updateEyeLookAt(delta);
+            }
+            return;
+        }
+
+        // Altura vertical de cadera (agacharse / salto parabólico) — activo en modo pose consciente incluso en PMX
+        if (this.hips.bone) {
+            if (this.hipsOriginalY === null) {
+                this.hipsOriginalY = this.hips.bone.position.y;
+            }
+            let jumpOffset = 0;
+            if (this.jumpTimer > 0) {
+                this.jumpTimer = Math.max(0, this.jumpTimer - delta);
+                const progress = 1 - (this.jumpTimer / this.jumpDuration);
+                jumpOffset = Math.sin(progress * Math.PI) * this.jumpPeakHeight;
+            }
+            this.hipsCurrentHeightOffset = THREE.MathUtils.lerp(
+                this.hipsCurrentHeightOffset,
+                this.hipsTargetHeightOffset,
+                Math.min(1, delta * 8)
+            );
+            const totalOffsetY = this.hipsCurrentHeightOffset + jumpOffset;
+            if (Math.abs(totalOffsetY) > 0.001 || this.jumpTimer > 0) {
+                this.hips.bone.position.y = this.hipsOriginalY + totalOffsetY;
             }
         }
 
@@ -781,8 +1012,16 @@ export class IKController {
         }
 
         // Actualizar posturas de las extremidades y articulaciones del cuerpo completo
+        const hasConsciousLimb = this.hasActiveConsciousPose();
         if (!skipLimbs) {
-            this.updateLimbs(delta);
+            this.consciousPoseWeight = 0;
+            this.updateLimbs(delta, LERP_SPEED_NORMAL);
+        } else if (hasConsciousLimb) {
+            // Override suave sobre animaciones VMD/PMX: interpolar peso hasta 1.0 para que el hueso alcance el target real
+            this.consciousPoseWeight = Math.min(1, this.consciousPoseWeight + delta * 6.0);
+            this.updateLimbs(delta, this.consciousPoseWeight);
+        } else {
+            this.consciousPoseWeight = Math.max(0, this.consciousPoseWeight - delta * 6.0);
         }
 
         // Actualizar posturas de las manos (procedural + slerp)
@@ -840,14 +1079,31 @@ export class IKController {
     private applyHandPoseBends(side: string, poseName: string, weight: number): void {
         const pose = this.HAND_POSES[poseName] || this.HAND_POSES.RELAX;
         const fingerNames = ['f_index', 'f_middle', 'f_ring', 'f_pinky', 'thumb'];
+        const jpSide = side === 'L' ? '左' : '右';
+        const jpFingerMap: Record<string, string> = {
+            thumb: '親指',
+            index: '人指',
+            middle: '中指',
+            ring: '薬指',
+            pinky: '小指'
+        };
+        const fullWidthNums = ['０', '１', '２', '３'];
         
         fingerNames.forEach(f => {
             const shortName = f.replace('f_', '');
             const vrmName = shortName === 'pinky' ? 'little' : shortName;
+            const jpFinger = jpFingerMap[shortName] || '';
             const val = pose[shortName] || 0;
 
             for (let i = 1; i <= 3; i++) {
+                const pmxIdx = shortName === 'thumb' ? i - 1 : i;
+                const jpAltFinger = shortName === 'index' ? '人差指' : '';
                 const formats = [
+                    // PMX / MMD japonés (incluyendo variante 人差指 para índice)
+                    `${jpSide}${jpFinger}${fullWidthNums[pmxIdx]}`,
+                    `${jpSide}${jpFinger}${pmxIdx}`,
+                    ...(jpAltFinger ? [`${jpSide}${jpAltFinger}${fullWidthNums[pmxIdx]}`, `${jpSide}${jpAltFinger}${pmxIdx}`] : []),
+
                     `${f}.0${i}.${side}`,
                     `${f}_0${i}_${side.toLowerCase()}`,
                     `def-${f}.0${i}.${side}`,
@@ -868,16 +1124,17 @@ export class IKController {
                     const bone = this.fingerBones.get(format.toLowerCase()) || this.fingerBones.get(format);
                     if (bone) {
                         const isVRMBone = format.toLowerCase().includes('j_bip');
+                        const isPMXBone = format.startsWith('左') || format.startsWith('右');
                         
                         const targetEuler = new THREE.Euler();
                         if (f === 'thumb') {
-                            if (isVRMBone) {
+                            if (isVRMBone || isPMXBone) {
                                 targetEuler.set(0, 0, (side === 'L' ? -1 : 1) * val * THREE.MathUtils.degToRad(35));
                             } else {
                                 targetEuler.set(val * THREE.MathUtils.degToRad(35), (side === 'L' ? -1 : 1) * val * THREE.MathUtils.degToRad(25), 0);
                             }
                         } else {
-                            if (isVRMBone) {
+                            if (isVRMBone || isPMXBone) {
                                 targetEuler.set(0, 0, (side === 'L' ? -1 : 1) * val * THREE.MathUtils.degToRad(70));
                             } else {
                                 targetEuler.set(val * THREE.MathUtils.degToRad(70), 0, 0);
@@ -898,19 +1155,35 @@ export class IKController {
     // PRIVADOS
     // ─────────────────────────────────────────────────────────────────────────
 
-    private updateLimbs(_delta: number): void {
+    private consciousPoseWeight: number = 0;
+
+    hasActiveConsciousPose(): boolean {
+        return (
+            this.leftArm.active ||
+            this.rightArm.active ||
+            this.leftForeArm.active ||
+            this.rightForeArm.active ||
+            this.headPose.active ||
+            this.torso.active ||
+            this.hips.active ||
+            this.leftLeg.active ||
+            this.rightLeg.active
+        );
+    }
+
+    private updateLimbs(_delta: number, speed: number = LERP_SPEED_NORMAL): void {
         if (!this.fullBodyReady) return;
 
-        this.interpolateLimb(this.leftArm, LERP_SPEED_NORMAL);
-        this.interpolateLimb(this.rightArm, LERP_SPEED_NORMAL);
-        this.interpolateLimb(this.leftForeArm, LERP_SPEED_NORMAL);
-        this.interpolateLimb(this.rightForeArm, LERP_SPEED_NORMAL);
-        this.interpolateLimb(this.headPose, LERP_SPEED_NORMAL);
+        this.interpolateLimb(this.leftArm, speed);
+        this.interpolateLimb(this.rightArm, speed);
+        this.interpolateLimb(this.leftForeArm, speed);
+        this.interpolateLimb(this.rightForeArm, speed);
+        this.interpolateLimb(this.headPose, speed);
         
-        this.interpolateFlexibleLimb(this.torso, LERP_SPEED_NORMAL);
-        this.interpolateFlexibleLimb(this.hips, LERP_SPEED_NORMAL);
-        this.interpolateFlexibleLimb(this.leftLeg, LERP_SPEED_NORMAL);
-        this.interpolateFlexibleLimb(this.rightLeg, LERP_SPEED_NORMAL);
+        this.interpolateFlexibleLimb(this.torso, speed);
+        this.interpolateFlexibleLimb(this.hips, speed);
+        this.interpolateFlexibleLimb(this.leftLeg, speed);
+        this.interpolateFlexibleLimb(this.rightLeg, speed);
     }
 
     private interpolateLimb(limb: LimbIKState, speed: number): void {
@@ -1198,6 +1471,10 @@ export class IKController {
             if (this.handPoseListener) {
                 window.removeEventListener('aiko-hand-pose', this.handPoseListener);
                 this.handPoseListener = null;
+            }
+            if (this.consciousListener) {
+                window.removeEventListener('nova-conscious-move', this.consciousListener);
+                this.consciousListener = null;
             }
         }
     }

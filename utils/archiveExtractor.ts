@@ -238,7 +238,7 @@ async function extractWithLibarchive(buffer: ArrayBuffer, fileName: string): Pro
   return fileMap;
 }
 
-export const SUPPORTED_ARCHIVE_EXTENSIONS = ['.zip', '.rar', '.7z', '.tar', '.tar.gz', '.tar.bz2', '.tgz', '.tbz2'];
+export const SUPPORTED_ARCHIVE_EXTENSIONS = ['.zip', '.rar', '.7z', '.tar', '.tar.gz', '.tar.bz2', '.tgz', '.tbz2', '.zipmod'];
 
 export function isSupportedArchive(fileName: string): boolean {
   const lower = fileName.toLowerCase();
@@ -253,7 +253,7 @@ export async function extractArchive(buffer: ArrayBuffer, fileName: string): Pro
 
   let fileMap: Map<string, Blob>;
 
-  if (magic === 'zip' || lowerName.endsWith('.zip')) {
+  if (magic === 'zip' || lowerName.endsWith('.zip') || lowerName.endsWith('.zipmod')) {
     fileMap = await extractZip(buffer);
   } else if (
     magic === 'rar' || lowerName.endsWith('.rar') ||
@@ -272,35 +272,63 @@ export async function extractArchive(buffer: ArrayBuffer, fileName: string): Pro
     }
   }
 
-  // Descomprimir automáticamente archivos comprimidos anidados (ej: tex/替换.rar)
-  // Muchos paquetes de MMD incluyen ropa/skins/texturas alternativas en archivos .rar/.zip internos
-  const nestedArchives = [...fileMap.entries()].filter(([k]) => {
-    const l = k.toLowerCase();
-    return (l.endsWith('.rar') || l.endsWith('.zip') || l.endsWith('.7z')) && k.includes('/') && k === k.toLowerCase();
-  });
+  // Descomprimir automáticamente paquetes comprimidos anidados (ej: TohsakaRin.zipmod en un .7z o tex/ropa.rar)
+  // Permite hasta 3 niveles de anidación (ej: .7z -> .zipmod -> .zip)
+  const isArchiveFile = (name: string) => {
+    const l = name.toLowerCase();
+    return l.endsWith('.zip') || l.endsWith('.zipmod') || l.endsWith('.rar') || l.endsWith('.7z') || l.endsWith('.tar') || l.endsWith('.tgz') || l.endsWith('.tbz2');
+  };
 
-  for (const [nestedPath, nestedBlob] of nestedArchives) {
-    console.log(`📦 [ArchiveExtractor] Descomprimiendo paquete anidado: "${nestedPath}" (${(nestedBlob.size / 1024 / 1024).toFixed(2)} MB)...`);
-    try {
-      const nestedBuf = await nestedBlob.arrayBuffer();
-      const isZip = nestedPath.toLowerCase().endsWith('.zip');
-      const subMap = isZip ? await extractZip(nestedBuf) : await extractWithLibarchive(nestedBuf, nestedPath);
+  const processedNested = new Set<string>();
+  let extractionRounds = 0;
+  const maxRounds = 3;
 
-      const parentDir = nestedPath.includes('/') ? nestedPath.substring(0, nestedPath.lastIndexOf('/') + 1) : '';
-      const folderNoExt = nestedPath.substring(0, nestedPath.lastIndexOf('.'));
+  while (extractionRounds < maxRounds) {
+    extractionRounds++;
+    // Encontrar todos los paquetes anidados que aún no hayamos extraído
+    const currentNested = [...fileMap.entries()].filter(([k]) => {
+      const lower = k.toLowerCase();
+      return isArchiveFile(lower) && !processedNested.has(lower);
+    });
 
-      for (const [sKey, sBlob] of subMap.entries()) {
-        fileMap.set(folderNoExt + '/' + sKey, sBlob);
-        fileMap.set((folderNoExt + '/' + sKey).toLowerCase(), sBlob);
-        fileMap.set(parentDir + sKey, sBlob);
-        fileMap.set((parentDir + sKey).toLowerCase(), sBlob);
-        const sBase = sKey.split('/').pop() || sKey;
-        fileMap.set(sBase, sBlob);
-        fileMap.set(sBase.toLowerCase(), sBlob);
+    if (currentNested.length === 0) break;
+
+    // Tomar solo una entrada por archivo (evitar duplicados por mayúsculas/minúsculas)
+    const uniqueNested = new Map<string, Blob>();
+    for (const [k, blob] of currentNested) {
+      const lower = k.toLowerCase();
+      if (!processedNested.has(lower) && !uniqueNested.has(lower)) {
+        uniqueNested.set(lower, blob);
+        processedNested.add(lower);
       }
-      console.log(`✅ [ArchiveExtractor] Se extrajeron ${subMap.size / 2} archivos de "${nestedPath}"`);
-    } catch (nErr) {
-      console.warn(`⚠️ [ArchiveExtractor] No se pudo extraer paquete anidado "${nestedPath}":`, nErr);
+    }
+
+    for (const [nestedPath, nestedBlob] of uniqueNested.entries()) {
+      console.log(`📦 [ArchiveExtractor] Descomprimiendo paquete anidado: "${nestedPath}" (${(nestedBlob.size / 1024 / 1024).toFixed(2)} MB)...`);
+      try {
+        const nestedBuf = await nestedBlob.arrayBuffer();
+        const nestedMagic = detectMagicBytes(new Uint8Array(nestedBuf.slice(0, 8)));
+        const isZipType = nestedMagic === 'zip' || nestedPath.endsWith('.zip') || nestedPath.endsWith('.zipmod');
+        const subMap = isZipType ? await extractZip(nestedBuf) : await extractWithLibarchive(nestedBuf, nestedPath);
+
+        const parentDir = nestedPath.includes('/') ? nestedPath.substring(0, nestedPath.lastIndexOf('/') + 1) : '';
+        const folderNoExt = nestedPath.substring(0, nestedPath.lastIndexOf('.'));
+
+        for (const [sKey, sBlob] of subMap.entries()) {
+          fileMap.set(folderNoExt + '/' + sKey, sBlob);
+          fileMap.set((folderNoExt + '/' + sKey).toLowerCase(), sBlob);
+          if (parentDir) {
+            fileMap.set(parentDir + sKey, sBlob);
+            fileMap.set((parentDir + sKey).toLowerCase(), sBlob);
+          }
+          const sBase = sKey.split('/').pop() || sKey;
+          fileMap.set(sBase, sBlob);
+          fileMap.set(sBase.toLowerCase(), sBlob);
+        }
+        console.log(`✅ [ArchiveExtractor] Se extrajeron ${subMap.size / 2} archivos de "${nestedPath}"`);
+      } catch (nErr) {
+        console.warn(`⚠️ [ArchiveExtractor] No se pudo extraer paquete anidado "${nestedPath}":`, nErr);
+      }
     }
   }
 
@@ -314,17 +342,20 @@ export async function extractArchive(buffer: ArrayBuffer, fileName: string): Pro
       return !imgExts.some(e => l.endsWith(e)) && !l.endsWith('.json');
     });
 
-    // Detectar otros formatos 3D no soportados presentes (ej: blend, pskx, obj)
+    // Detectar otros formatos 3D no soportados presentes (ej: unity3d, blend, pskx, obj)
     const formats3D = uniqueFiles.filter(k => {
       const l = k.toLowerCase();
-      return l.endsWith('.obj') || l.endsWith('.blend') || l.endsWith('.pskx') || l.endsWith('.smd') || l.endsWith('.x') || l.endsWith('.uemodel');
+      return l.endsWith('.unity3d') || l.endsWith('.assetbundle') || l.endsWith('.obj') || l.endsWith('.blend') || l.endsWith('.pskx') || l.endsWith('.smd') || l.endsWith('.x') || l.endsWith('.uemodel');
     });
 
+    const hasUnityMods = uniqueFiles.some(k => k.toLowerCase().endsWith('.unity3d') || k.toLowerCase().endsWith('.assetbundle'));
+
     let errMsg = `El archivo "${fileName}" no contiene ningún modelo 3D compatible (.pmx, .pmd, .fbx, .glb, .gltf).`;
-    if (formats3D.length > 0) {
+    if (hasUnityMods) {
+      errMsg = `El archivo "${fileName}" es un mod de Koikatsu / Illusion (AssetBundle de Unity ".unity3d"). Este tipo de mods no contiene directamente una malla estándar (.pmx o .glb), sino código binario y recursos propietarios del motor Unity. Para usarlo en Nova/MMD, el modelo debe exportarse a formato .PMX o .GLB usando herramientas como KKManager, SB3Utility o Blender.`;
+    } else if (formats3D.length > 0) {
       errMsg += ` Se detectaron archivos 3D no soportados directamente: [${formats3D.join(', ')}].`;
-    }
-    if (nonImg.length > 0) {
+    } else if (nonImg.length > 0) {
       errMsg += ` Archivos encontrados: [${nonImg.slice(0, 15).join(', ')}]`;
     } else {
       errMsg += ` Solo se encontraron texturas y archivos JSON.`;

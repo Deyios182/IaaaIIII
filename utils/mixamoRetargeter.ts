@@ -654,15 +654,30 @@ export function retargetMixamoClip(
           const refMixamoHipsY = (initSrcY > 70) ? initSrcY : 100.0;
 
           for (let i = 0; i < posValues.length; i += 3) {
-            const deltaX = (posValues[i] - initSrcX) * rootScaleFactor;
-            const deltaZ = (posValues[i + 2] - initSrcZ) * rootScaleFactor;
+            const rawX = posValues[i];
+            const rawY = posValues[i + 1];
+            const rawZ = posValues[i + 2];
+
+            if (!Number.isFinite(rawX) || !Number.isFinite(rawY) || !Number.isFinite(rawZ)) {
+              posValues[i] = restPos.x;
+              posValues[i + 1] = restPos.y + groundOffsetY;
+              posValues[i + 2] = restPos.z;
+              continue;
+            }
+
+            const deltaX = (rawX - initSrcX) * rootScaleFactor;
+            const deltaZ = (rawZ - initSrcZ) * rootScaleFactor;
 
             // Relación de altura Mixamo (1.0 = de pie, 0.25 = en el suelo/sentado)
-            const yRatio = posValues[i + 1] / refMixamoHipsY;
+            const yRatio = rawY / refMixamoHipsY;
 
-            posValues[i] = restPos.x + deltaX * 0.5;
-            posValues[i + 1] = restPos.y * yRatio + groundOffsetY;
-            posValues[i + 2] = restPos.z + deltaZ * 0.5;
+            const calcX = restPos.x + deltaX * 0.5;
+            const calcY = restPos.y * yRatio + groundOffsetY;
+            const calcZ = restPos.z + deltaZ * 0.5;
+
+            posValues[i] = Number.isFinite(calcX) ? calcX : restPos.x;
+            posValues[i + 1] = Number.isFinite(calcY) ? calcY : restPos.y + groundOffsetY;
+            posValues[i + 2] = Number.isFinite(calcZ) ? calcZ : restPos.z;
           }
 
           return posTrack;

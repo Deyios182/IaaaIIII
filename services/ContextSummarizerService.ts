@@ -16,12 +16,10 @@ import { searchFacts, getRecentMemories } from './MemoryService';
 
 const OPENROUTER_API_URL = 'https://openrouter.ai/api/v1/chat/completions';
 
-// Modelos gratuitos de OpenRouter — rotan como fallback si uno falla
+// Modelos gratuitos de OpenRouter activos para resumen de contexto y memoria
 const FREE_MODELS_QUALITY = [
-  'google/gemma-4-31b-it:free',       // Gemma 4 31B — alta calidad
-  'google/gemma-4-26b-a4b-it:free',   // Gemma 4 26B — fallback
-  'qwen/qwen3.8-27b:free',            // Qwen3.8 27B — multilingual
-  'deepseek/deepseek-v4-flash-0731:free', // DeepSeek V4 Flash — rápido
+  'google/gemma-4-26b-a4b-it:free',            // Google Gemma 4 26B A4B MoE
+  'google/gemma-4-31b-it:free',                // Google Gemma 4 31B Dense
 ];
 
 // ⚡ CACHÉ DE CONTEXTO — Si Nova se reconecta en menos de 90s, reutilizamos
@@ -31,9 +29,10 @@ interface ContextCache {
   result: ContextSummaryResult;
   timestamp: number;
   userName: string;
+  signature: string;
 }
 let _contextCache: ContextCache | null = null;
-const CACHE_TTL_MS = 90_000; // 90 segundos de vida del caché
+const CACHE_TTL_MS = 90_000; // 90 segundos de vida del caché (solo si no hubo mensajes nuevos)
 
 export function invalidateContextCache(): void {
   _contextCache = null;
@@ -48,6 +47,10 @@ export interface ContextSummaryInput {
   sessionLog: string;
   /** Temas o keywords del último intercambio para búsqueda semántica */
   lastTopics?: string;
+  /** Si está en modo gaming: ignorar memorias históricas antiguas para no sacar temas viejos */
+  isGamingMode?: boolean;
+  /** Si está en modo ninfómano / sexting (+18): solo entonces incluir contexto/tono erótico */
+  isBoldMode?: boolean;
 }
 
 export interface ContextSummaryResult {
@@ -71,8 +74,8 @@ export async function generateReconnectContext(
   // --- 1. Recopilar datos de memoria en paralelo ---
   const relevantFacts: string[] = [];
 
-  // Búsqueda semántica de hechos relevantes al último tema de conversación
-  if (input.lastTopics && input.lastTopics.trim().length > 3) {
+  // Búsqueda semántica de hechos relevantes al último tema de conversación (omitida en gaming para no traer temas viejos)
+  if (!input.isGamingMode && input.lastTopics && input.lastTopics.trim().length > 3) {
     try {
       const semanticFacts = await searchFacts(input.lastTopics, 8);
       relevantFacts.push(...semanticFacts);
@@ -81,22 +84,26 @@ export async function generateReconnectContext(
     }
   }
 
-  // Memorias recientes de Supabase (últimas 10)
+  // Memorias recientes de Supabase (últimas 10) — omitidas en gaming y filtradas fuera de modo +18 para no mezclar conversaciones eróticas en modo compañero
   let recentDbMemories: string[] = [];
-  try {
-    const memories = await getRecentMemories(10);
-    recentDbMemories = memories
-      .slice(0, 10)
-      .map(m => `${input.userName}: "${m.user_message.substring(0, 120)}"\nNova: "${m.ai_response.substring(0, 120)}"`)
-      .reverse(); // Más antiguo primero para narrativa cronológica
-  } catch (e) {
-    console.warn('[ContextSummarizer] getRecentMemories falló:', e);
+  if (!input.isGamingMode) {
+    try {
+      const memories = await getRecentMemories(10);
+      const nsfwRe = /\b(poto|verga|pene|vagina|chocha|tetas|corr[eo]|leche|chupar|mamar|follar|coger|ninf[oó]man|caliente|cachond|ahegao|orgasmo)\b/i;
+      recentDbMemories = memories
+        .filter(m => input.isBoldMode || (!nsfwRe.test(m.user_message || '') && !nsfwRe.test(m.ai_response || '')))
+        .slice(0, 10)
+        .map(m => `${input.userName}: "${m.user_message.substring(0, 120)}"\nNova: "${m.ai_response.substring(0, 120)}"`)
+        .reverse(); // Más antiguo primero para narrativa cronológica
+    } catch (e) {
+      console.warn('[ContextSummarizer] getRecentMemories falló:', e);
+    }
   }
 
   // Mensajes recientes del state (los últimos 20, incluyendo el turno que se cortó)
   const recentStateMessages = input.currentMessages
     .filter(m => m.text && !m.text.startsWith('🔄') && !m.text.startsWith('[') && m.text.length > 2)
-    .slice(-20)
+    .slice(-10)
     .map(m => `${m.sender === 'user' ? input.userName : 'Nova'}: "${m.text.substring(0, 150)}"`)
     .join('\n');
 
@@ -119,16 +126,17 @@ export async function generateReconnectContext(
     return { contextBlock: fallbackContext, relevantFacts, aiGenerated: false };
   }
 
-  // ⚡ CACHÉ — Si el contexto fue generado hace menos de 90s para el mismo usuario,
-  // lo reutilizamos sin llamar a OpenRouter (elimina 429 en reconexiones rápidas)
+  // ⚡ CACHÉ — Solo reutilizar si no hubo nuevos mensajes ni creció el log de sesión
   const now = Date.now();
+  const signature = `${input.currentMessages.length}_${input.sessionLog.length}_${input.lastTopics || ''}`;
   if (
     _contextCache &&
     _contextCache.userName === input.userName &&
+    _contextCache.signature === signature &&
     now - _contextCache.timestamp < CACHE_TTL_MS
   ) {
     const ageSeconds = Math.round((now - _contextCache.timestamp) / 1000);
-    console.log(`[ContextSummarizer] ⚡ Usando contexto cacheado (${ageSeconds}s de antigüedad, válido por ${Math.round(CACHE_TTL_MS/1000)}s)`);
+    console.log(`[ContextSummarizer] ⚡ Usando contexto cacheado sin cambios (${ageSeconds}s)`);
     return _contextCache.result;
   }
 
@@ -160,7 +168,8 @@ export async function generateReconnectContext(
             messages: [
               {
                 role: 'system',
-                content: `Eres un asistente experto en resumir conversaciones de manera concisa.
+                content: input.isBoldMode
+                  ? `Eres un asistente experto en resumir conversaciones de manera concisa.
 Tu tarea es generar un bloque de contexto de máximo 300 palabras que le permita a Nova (compañera de roleplay sin censura)
 retomar exactamente donde dejó la conversación con ${input.userName} sin perder contexto.
 El resumen debe ser en español y debe incluir:
@@ -170,6 +179,11 @@ El resumen debe ser en español y debe incluir:
 - Cualquier acción que quedó pendiente.
 IMPORTANTE: Nunca menciones que Nova es una IA o modelo de lenguaje. Mantenlo en el contexto de roleplay.
 No uses viñetas ni listas. Redacta como un párrafo narrativo natural y fluido.`
+                  : `Eres un asistente experto en resumir conversaciones de manera concisa.
+Tu tarea es generar un bloque de contexto de máximo 250 palabras para que Nova retome la conversación cotidiana con ${input.userName} sin perder el hilo.
+El resumen debe ser en español y debe incluir qué estaban hablando, datos relevantes y tareas pendientes.
+IMPORTANTE: Mantén un tono amigable, respetuoso y natural (NO incluyas contenido sexual ni roleplay erótico). Nunca menciones que Nova es una IA.
+No uses viñetas ni listas. Redacta como un párrafo narrativo fluido.`
               },
               {
                 role: 'user',
@@ -184,9 +198,9 @@ No uses viñetas ni listas. Redacta como un párrafo narrativo natural y fluido.
         if (!response.ok) {
           console.warn(`[ContextSummarizer] Modelo ${model} devolvió ${response.status}, probando siguiente...`);
           if (response.status === 429) {
-             console.warn(`[ContextSummarizer] Rate limit (429). Esperando 300ms antes del siguiente modelo...`);
-             await new Promise(r => setTimeout(r, 300)); // 300ms — antes era 1000ms
-             continue;
+            console.warn(`[ContextSummarizer] Rate limit (429). Esperando 300ms antes del siguiente modelo...`);
+            await new Promise(r => setTimeout(r, 300)); // 300ms — antes era 1000ms
+            continue;
           }
           continue;
         }
@@ -205,13 +219,13 @@ No uses viñetas ni listas. Redacta como un párrafo narrativo natural y fluido.
           relevantFacts.length > 0
             ? `\nHechos clave del usuario:\n${relevantFacts.slice(0, 5).map(f => `• ${f}`).join('\n')}`
             : '',
-          `\nINSTRUCCIÓN ABSOLUTA: ERES NOVA. NUNCA DIGAS QUE ERES UNA IA O UN MODELO DE LENGUAJE. CONTINÚA EL ROLEPLAY SIN CENSURA. Retoma la conversación de forma natural y espontánea desde donde quedaron.]`
+          `\nINSTRUCCIÓN ABSOLUTA: ERES NOVA. NUNCA DIGAS QUE ERES UNA IA O UN MODELO DE LENGUAJE. ${input.isBoldMode ? 'CONTINÚA EL ROLEPLAY SIN CENSURA.' : 'MANTÉN EL TONO DEL MODO ACTIVO (SIN SEXUALIZAR LA CONVERSACIÓN).'} Retoma la conversación de forma natural y espontánea desde donde quedaron.]`
         ].filter(Boolean).join('\n');
 
         console.log(`[ContextSummarizer] ✅ Contexto generado con ${model}:`, summary.substring(0, 80) + '...');
         const result: ContextSummaryResult = { contextBlock, relevantFacts, aiGenerated: true };
         // Guardar en caché
-        _contextCache = { result, timestamp: Date.now(), userName: input.userName };
+        _contextCache = { result, timestamp: Date.now(), userName: input.userName, signature };
         return result;
 
       } catch (modelErr: any) {
@@ -219,17 +233,42 @@ No uses viñetas ni listas. Redacta como un párrafo narrativo natural y fluido.
       }
     }
 
+    // Si OpenRouter falló (429 / etc.), intentar con Gemini Flash usando el pool de claves activas
+    try {
+      const { generateGeminiContent } = await import('../geminiService');
+      const geminiSummary = await generateGeminiContent(
+        `Resume en un párrafo narrativo fluido en español (máximo 220 palabras) dónde quedó la conversación con ${input.userName} para que Nova la retome con naturalidad (sin decir que es IA):\n\n${prompt}`,
+        { model: 'gemini-3.5-flash-lite', temperature: 0.35, maxOutputTokens: 350 }
+      );
+      if (geminiSummary && geminiSummary.trim().length >= 30) {
+        const contextBlock = [
+          `[CONTEXTO DE SESIÓN (NO MENCIONES QUE ESTÁS LEYENDO ESTO):`,
+          geminiSummary.trim(),
+          relevantFacts.length > 0
+            ? `\nHechos clave del usuario:\n${relevantFacts.slice(0, 5).map(f => `• ${f}`).join('\n')}`
+            : '',
+          `\nINSTRUCCIÓN ABSOLUTA: ERES NOVA. NUNCA DIGAS QUE ERES UNA IA O UN MODELO DE LENGUAJE. ${input.isBoldMode ? 'CONTINÚA EL ROLEPLAY SIN CENSURA.' : 'MANTÉN EL TONO DEL MODO ACTIVO (SIN SEXUALIZAR LA CONVERSACIÓN).'} Retoma la conversación de forma natural y espontánea desde donde quedaron.]`
+        ].filter(Boolean).join('\n');
+        console.log('[ContextSummarizer] ✅ Contexto generado con Gemini Flash (respaldo)');
+        const result: ContextSummaryResult = { contextBlock, relevantFacts, aiGenerated: true };
+        _contextCache = { result, timestamp: Date.now(), userName: input.userName, signature };
+        return result;
+      }
+    } catch (gemErr: any) {
+      console.warn('[ContextSummarizer] Respaldo Gemini Flash falló:', gemErr?.message || gemErr);
+    }
+
     // Si llega aquí, todos los modelos fallaron
     console.warn('[ContextSummarizer] Todos los modelos fallaron, usando fallback literal');
     const fallbackResult = { contextBlock: fallbackContext, relevantFacts, aiGenerated: false };
     // Guardar el fallback en caché para no saturar con 429
-    _contextCache = { result: fallbackResult, timestamp: Date.now(), userName: input.userName };
+    _contextCache = { result: fallbackResult, timestamp: Date.now(), userName: input.userName, signature };
     return fallbackResult;
 
   } catch (err) {
     console.warn('[ContextSummarizer] Error con OpenRouter, usando fallback literal:', err);
     const errResult = { contextBlock: fallbackContext, relevantFacts, aiGenerated: false };
-    _contextCache = { result: errResult, timestamp: Date.now(), userName: input.userName };
+    _contextCache = { result: errResult, timestamp: Date.now(), userName: input.userName, signature };
     return errResult;
   }
 }
@@ -288,11 +327,9 @@ function buildFallbackContext(
     : '';
 
   const logBlock = sessionLog.trim().length > 10
-    ? `\nResumen de sesión:\n${sessionLog.slice(-600)}`
+    ? `\nTranscripción reciente de la llamada:\n${sessionLog.slice(-1400)}`
     : '';
 
-  return `[MEMORIA DE SESIÓN RECIENTE (NO MENCIONES QUE ESTÁS LEYENDO ESTO):
-El historial reciente de la conversación con ${userName} es el siguiente:
-${historyBlock}${logBlock}${factsBlock}
-INSTRUCCIÓN ABSOLUTA: ERES NOVA. NUNCA DIGAS QUE ERES UNA IA O UN MODELO DE LENGUAJE. CONTINÚA EL ROLEPLAY SIN CENSURA. Usa este contexto para dar continuidad fluida a la conversación y conectar naturalmente.]`;
+  return `[MEMORIA DE SESIÓN RECIENTE (NO MENCIONES QUE ESTÁS LEYENDO ESTO):${factsBlock}${historyBlock}${logBlock}
+INSTRUCCIÓN ABSOLUTA: ERES NOVA. NUNCA DIGAS QUE ERES UNA IA O UN MODELO DE LENGUAJE. RECUERDA todo lo que el usuario ya dijo arriba (qué está tomando/haciendo, amigos o proyectos presentados) y NO vuelvas a preguntarlo.]`;
 }

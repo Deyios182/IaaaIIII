@@ -169,6 +169,7 @@ export interface AppState {
   };
   userFaceDescriptor?: number[]; // 🆕 Descriptor facial del usuario principal
   selectedBrain: 'gemini-live' | 'grok' | 'gpt4o' | 'claude' | 'local'; // 🆕 Modelo de IA para conversaciones
+  liveModelName?: string; // 🆕 Modelo Gemini Live activo (nativo, 3.1, 3.8, etc.)
   localApiUrl?: string; // 🆕 URL del servidor local (ej: http://localhost:11434/v1)
   localModelName?: string; // 🆕 Nombre del modelo local (ej: qwen2.5)
 }

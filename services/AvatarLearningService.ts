@@ -8,6 +8,7 @@
  */
 
 import { supabase, isSupabaseConfigured } from './supabaseClient';
+import { getAllAvatarNicknames } from '../utils/modelStore';
 
 export interface AvatarPreference {
   id?: string;
@@ -168,12 +169,14 @@ export class AvatarLearningService {
   static learnExplicitPreference(text: string): { avatar: string; topicOrMood: string } | null {
     const textLower = text.toLowerCase();
     
-    // Check avatar keywords
+    // Check avatar keywords from saved nicknames
+    const nicknames = Object.values(getAllAvatarNicknames());
     let targetAvatar = '';
-    if (textLower.includes('anime') || textLower.includes('animé') || textLower.includes('nova anime')) {
-      targetAvatar = 'Nova Anime';
-    } else if (textLower.includes('grokani') || textLower.includes('realista') || textLower.includes('groka')) {
-      targetAvatar = 'Grokani';
+    for (const name of nicknames) {
+      if (textLower.includes(name.toLowerCase())) {
+        targetAvatar = name;
+        break;
+      }
     }
 
     if (!targetAvatar) return null;

@@ -16,7 +16,8 @@ export type Emotion =
     | 'tender'
     | 'curious'
     | 'smug'
-    | 'relieved';
+    | 'relieved'
+    | 'silly';
 
 export interface EmotionResult {
     emotion: Emotion;
@@ -79,6 +80,9 @@ export function detectEmotion(text: string): EmotionResult {
         relieved: [
             'menos mal', 'por fin', 'aliviada', 'qué alivio', 'respiro', 'ya pasó',
             'tranquilidad', 'paz', 'uf', '😌'
+        ],
+        silly: [
+            'lengua', 'bleh', 'sacar la lengua', 'burlona', '😛', '😜', '😝', 'bromista'
         ]
     };
 
@@ -139,7 +143,8 @@ export function emotionToAnimation(emotion: Emotion): string {
         tender: 'listen_attentive',
         curious: 'curious_lean',
         smug: 'playful_tease',
-        relieved: 'stretch_relax'
+        relieved: 'stretch_relax',
+        silly: 'playful_tease'
     };
 
     return animationMap[emotion] || 'Idle';
@@ -240,6 +245,12 @@ export function emotionToFacialExpression(emotion: Emotion, intensity: number): 
             expressions['mouthSmileL'] = smoothIntensity * 0.5;
             expressions['mouthSmileR'] = smoothIntensity * 0.5;
             expressions['browInnerUp'] = -smoothIntensity * 0.2;
+            break;
+
+        case 'silly':
+            expressions['mouthSmileL'] = smoothIntensity * 0.6;
+            expressions['mouthSmileR'] = smoothIntensity * 0.6;
+            expressions['eyeBlinkL'] = smoothIntensity * 0.8;
             break;
 
         default:

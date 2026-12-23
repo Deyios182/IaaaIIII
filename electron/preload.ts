@@ -64,7 +64,21 @@ contextBridge.exposeInMainWorld('electronAPI', {
     },
     
     // Modelos
-    getAvailableModels: () => ipcRenderer.invoke('get-available-models')
+    getAvailableModels: () => ipcRenderer.invoke('get-available-models'),
+
+    // Descargar video desde URL para tracking de pose en Avatar Studio
+    downloadVideoFromUrl: (url: string) => ipcRenderer.invoke('system:download-video-from-url', url),
+
+    // Búsqueda web directa sin CORS
+    webSearch: (query: string) => ipcRenderer.invoke('system:web-search', query),
+
+    // 🧠 Contexto real del SO para Motor de Rutinas (AutonomyEngine)
+    getSystemContext: () => ipcRenderer.invoke('system:get-context'),
+    onSystemContextUpdate: (callback: (ctx: any) => void) => {
+        const handler = (_event: any, ctx: any) => callback(ctx);
+        ipcRenderer.on('system:context-update', handler);
+        return () => ipcRenderer.removeListener('system:context-update', handler);
+    }
 });
 
 // Exponer detector de si estamos en Electron

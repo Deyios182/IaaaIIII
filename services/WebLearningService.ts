@@ -10,6 +10,7 @@
  */
 
 import { supabase, isSupabaseConfigured } from './supabaseClient';
+import { isSupabaseAvailable } from './MemoryService';
 
 // ============ TIPOS ============
 
@@ -53,12 +54,63 @@ export interface NovaSkill {
 export async function searchDuckDuckGo(query: string): Promise<string> {
     console.log('🔍 [WebSearch] Buscando:', query);
 
-    // ─── Motor 1: DuckDuckGo HTML via allorigins proxy (resultados reales) ───
+    // ─── Motor 0: Clima directo sin CORS (wttr.in) ───
+    if (/\b(clima|tiempo|lluvia|lloviendo|llovi[oó]|temperatura|pron[oó]stico)\b/i.test(query)) {
+        try {
+            const loc = query
+                .replace(/\b(clima|actual|tiempo|lluvia|lloviendo|llovi[oó]|temperatura|pron[oó]stico|en|de|el|la|hoy|ahora)\b/gi, '')
+                .trim() || 'Santiago Chile';
+            const res = await fetch(`https://wttr.in/${encodeURIComponent(loc)}?format=3&lang=es`, { signal: AbortSignal.timeout(3000) });
+            if (res.ok) {
+                const txt = (await res.text()).trim();
+                if (txt && !txt.includes('Unknown location')) {
+                    console.log(`✅ [WebSearch] Clima wttr.in: ${txt}`);
+                    return `Clima actual (${loc}): ${txt}`;
+                }
+            }
+        } catch (e: any) {
+            console.warn('[WebSearch] wttr.in falló:', e.message);
+        }
+    }
+
+    // ─── Motor 1: Electron IPC directo a DuckDuckGo (SIN CORS ni proxies caídos) ───
+    try {
+        const electronApi = (window as any).electronAPI;
+        if (electronApi?.webSearch) {
+            const res = await electronApi.webSearch(query);
+            if (res?.success && res?.text) {
+                console.log('✅ [WebSearch] Electron DuckDuckGo directo exitoso');
+                return `Resultados web para "${query}":\n\n${res.text}`;
+            }
+            if (res?.error) {
+                console.warn('[WebSearch] Electron DuckDuckGo sin resultados:', res.error);
+            }
+        }
+    } catch (e: any) {
+        console.warn('[WebSearch] Electron IPC falló:', e.message);
+    }
+
+    // ─── Motor 1.5: Gemini Google Search Grounding (búsqueda en Google en tiempo real) ───
+    try {
+        const { generateGeminiContent } = await import('../geminiService');
+        const grounded = await generateGeminiContent(
+            `Busca en internet información actualizada y responde de forma concisa y precisa en español (máximo 220 palabras) sobre: "${query}"`,
+            { enableGoogleSearch: true, temperature: 0.2, maxOutputTokens: 450 }
+        );
+        if (grounded && grounded.trim().length > 20) {
+            console.log('✅ [WebSearch] Gemini Google Search Grounding exitoso');
+            return `Resultados web (Google) para "${query}":\n\n${grounded.trim()}`;
+        }
+    } catch (e: any) {
+        console.warn('[WebSearch] Gemini Google Search falló:', e.message);
+    }
+
+    // ─── Motor 2: DuckDuckGo HTML via allorigins proxy (solo si no estamos en Electron) ───
     try {
         const ddgUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}&kl=es-es`;
         const proxyUrl = `https://api.allorigins.win/get?url=${encodeURIComponent(ddgUrl)}`;
 
-        const res = await fetch(proxyUrl, { signal: AbortSignal.timeout(8000) });
+        const res = await fetch(proxyUrl, { signal: AbortSignal.timeout(5000) });
         if (res.ok) {
             const json = await res.json();
             const html: string = json?.contents || '';
@@ -90,11 +142,31 @@ export async function searchDuckDuckGo(query: string): Promise<string> {
         console.warn('[WebSearch] DDG HTML falló:', e.message);
     }
 
+    // ─── Motor 2.5: Wikipedia ES API (respaldo enciclopédico CORS nativo) ───
+    try {
+        const wikiUrl = `https://es.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(query)}&utf8=&format=json&origin=*&srlimit=3`;
+        const res = await fetch(wikiUrl, { signal: AbortSignal.timeout(3500) });
+        if (res.ok) {
+            const data = await res.json();
+            const hits = data?.query?.search || [];
+            if (hits.length > 0) {
+                const results = hits.map((h: any) => {
+                    const clean = String(h.snippet || '').replace(/<[^>]+>/g, '').trim();
+                    return `**${h.title}**\n${clean}`;
+                }).join('\n\n');
+                console.log(`✅ [WebSearch] Wikipedia ES: ${hits.length} resultados`);
+                return `Resultados para "${query}":\n\n${results}`;
+            }
+        }
+    } catch (e: any) {
+        console.warn('[WebSearch] Wikipedia ES falló:', e.message);
+    }
+
     // ─── Motor 2: DuckDuckGo Instant Answer via allorigins proxy (CORS-safe) ───
     try {
         const ddgApiUrl = `https://api.duckduckgo.com/?q=${encodeURIComponent(query)}&format=json&no_html=1&skip_disambig=1`;
         const proxyUrl2 = `https://api.allorigins.win/get?url=${encodeURIComponent(ddgApiUrl)}`;
-        const res = await fetch(proxyUrl2, { signal: AbortSignal.timeout(6000) });
+        const res = await fetch(proxyUrl2, { signal: AbortSignal.timeout(2000) });
         if (res.ok) {
             const json = await res.json();
             const data = JSON.parse(json?.contents || '{}');
@@ -118,11 +190,12 @@ export async function searchDuckDuckGo(query: string): Promise<string> {
     // ─── Motor 3: OpenRouter AI fallback (responde desde su conocimiento) ───
     const openRouterKey = (import.meta as any).env?.VITE_OPENROUTER_API_KEY;
     if (openRouterKey) {
-        // Modelos gratuitos actualizados y verificados en OpenRouter (Sep 2025)
+        // Modelos gratuitos actualizados y activos en OpenRouter
         const FREE_MODELS_FAST = [
-            'google/gemma-3-27b-it:free',        // Gemma 3 27B — más disponible
-            'qwen/qwen3-235b-a22b:free',          // Qwen3 235B — alta calidad
-            'deepseek/deepseek-chat-v3-0324:free' // DeepSeek Chat V3 — sólido
+            'google/gemma-4-26b-a4b-it:free',           // Google Gemma 4 26B
+            'google/gemma-4-31b-it:free',               // Google Gemma 4 31B
+            'nvidia/nemotron-3.5-lightning:free',        // NVIDIA Nemotron 3.5 Lightning
+            'liquid/lfm-3-1.7b:free'                    // LiquidAI LFM3 1.7B
         ];
 
         console.log('[WebSearch] Usando OpenRouter como fallback para:', query);
@@ -145,7 +218,7 @@ export async function searchDuckDuckGo(query: string): Promise<string> {
                         temperature: 0.3,
                         max_tokens: 300
                     }),
-                    signal: AbortSignal.timeout(10000)
+                    signal: AbortSignal.timeout(3500)
                 });
                 if (res.status === 429) {
                     console.warn(`[WebSearch] OpenRouter ${model} → 429 (rate limit), saltando al siguiente`);
@@ -272,7 +345,7 @@ export async function learnSkill(
  * Obtiene todas las habilidades aprendidas del usuario desde Supabase.
  */
 export async function getLearnedSkills(): Promise<NovaSkill[]> {
-    if (!isSupabaseConfigured()) return [];
+    if (!isSupabaseConfigured() || !isSupabaseAvailable()) return [];
 
     try {
         const { data: { user } } = await supabase.auth.getUser();
